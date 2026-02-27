@@ -144,6 +144,12 @@ def main() -> None:
     ap.add_argument("--weight_decay", type=float, default=1e-4)
     ap.add_argument("--grad_clip", type=float, default=1.0)
 
+    ap.add_argument("--dt_sensor_hidden", type=int, default=64)
+    ap.add_argument("--dt_node_hidden", type=int, default=64)
+    ap.add_argument("--dt_gnn_layers", type=int, default=3)
+    ap.add_argument("--dt_head_hidden", type=int, default=256)
+    ap.add_argument("--dt_dropout", type=float, default=0.1)
+
     ap.add_argument("--l_pred", type=int, default=36)
     ap.add_argument("--l_det", type=int, default=36)
     ap.add_argument("--topk", type=int, default=5)
@@ -152,6 +158,7 @@ def main() -> None:
     ap.add_argument("--device", type=str, default="auto")
     ap.add_argument("--num_workers", type=int, default=0)
     ap.add_argument("--log_every", type=int, default=50)
+    ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -160,10 +167,11 @@ def main() -> None:
     set_seed(args.seed)
     device = pick_device(args.device)
 
-    print(f"{now()} [detector] device={device} seed={args.seed}")
-    print(f"{now()} [detector] leak_root={args.leak_root}")
-    print(f"{now()} [detector] inp_path={args.inp_path}")
-    print(f"{now()} [detector] predictor_ckpt={args.predictor_ckpt}")
+    if not args.quiet:
+        print(f"{now()} [detector] device={device} seed={args.seed}")
+        print(f"{now()} [detector] leak_root={args.leak_root}")
+        print(f"{now()} [detector] inp_path={args.inp_path}")
+        print(f"{now()} [detector] predictor_ckpt={args.predictor_ckpt}")
 
     # Load predictor (**frozen**)
     predictor, predictor_ckpt = load_predictor(args.predictor_ckpt, device)
@@ -193,11 +201,12 @@ def main() -> None:
     missing = all_pipes - train_pipes
     if missing:
         raise RuntimeError(f"Train split missing {len(missing)} pipes, e.g. {sorted(list(missing))[:10]}")
-    print(f"{now()} [detector] train dataset covers leak pipes: {len(train_pipes)}/{len(all_pipes)}")
-    print(f"{now()} [detector] unique leak pipes: train={len(train_pipes)} val={len({scenario_to_pipe_id(s) for s in leak_val})} test={len({scenario_to_pipe_id(s) for s in leak_test})}")
-    print(f"{now()} [detector] leak scenes: total={len(base_ds.leak_scene_ids)} train={len(leak_train)} val={len(leak_val)} test={len(leak_test)}")
-    print(f"{now()} [detector] noleak scenes: total={len(base_ds.noleak_scene_ids)} train={len(nl_train)} val={len(nl_val)} test={len(nl_test)}")
-    print(f"{now()} [detector] classes: num_pipes={base_ds.num_pipes} num_classes={base_ds.num_pipes+1}")
+    if not args.quiet:
+        print(f"{now()} [detector] train dataset covers leak pipes: {len(train_pipes)}/{len(all_pipes)}")
+        print(f"{now()} [detector] unique leak pipes: train={len(train_pipes)} val={len({scenario_to_pipe_id(s) for s in leak_val})} test={len({scenario_to_pipe_id(s) for s in leak_test})}")
+        print(f"{now()} [detector] leak scenes: total={len(base_ds.leak_scene_ids)} train={len(leak_train)} val={len(leak_val)} test={len(leak_test)}")
+        print(f"{now()} [detector] noleak scenes: total={len(base_ds.noleak_scene_ids)} train={len(nl_train)} val={len(nl_val)} test={len(nl_test)}")
+        print(f"{now()} [detector] classes: num_pipes={base_ds.num_pipes} num_classes={base_ds.num_pipes+1}")
 
     # Build datasets for train/val/test
     train_ds = AbruptLeakDetectorDataset(
@@ -247,10 +256,11 @@ def main() -> None:
         inp_path=args.inp_path,
         sensor_node_ids=sensor_ids, # CSV columns are node IDs
         pipe_ids_in_order=pipe_ids_in_order, # aligns with dataset label indices
-        sensor_hidden=64,
-        node_hidden=64,
-        gnn_layers=2,
-        dropout=0.1,
+        sensor_hidden=args.dt_sensor_hidden,
+        node_hidden=args.dt_node_hidden,
+        gnn_layers=args.dt_gnn_layers,
+        head_hidden=args.dt_head_hidden,
+        dropout=args.dt_dropout,
         use_time=True,
     ).to(device)
 
@@ -286,7 +296,8 @@ def main() -> None:
     }
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    print(f"{now()} [detector] start training: epochs={args.epochs}, steps/epoch={args.steps_per_epoch}, batch={args.batch_size}")
+    if not args.quiet:
+        print(f"{now()} [detector] start training: epochs={args.epochs}, steps/epoch={args.steps_per_epoch}, batch={args.batch_size}")
     global_step = 0
     for epoch in range(1, args.epochs + 1):
         detector.train()
@@ -320,28 +331,29 @@ def main() -> None:
             seen += noisy_seg.size(0)
             global_step += 1
 
-            if (it % args.log_every) == 0:
+            if not args.quiet and (it % args.log_every) == 0:
                 avg = running / max(seen, 1)
                 print(f"{now()} [detector][epoch {epoch:02d}] step {it:05d}/{len(train_loader):05d} loss={avg:.6f}")
 
         train_loss = running / max(seen, 1)
         val_metrics = evaluator.evaluate(val_loader)
-        print(
-            f"{now()} [detector][epoch {epoch:02d}] done. "
-            f"train_loss={train_loss:.6f} "
-            f"leak_ar={val_metrics['ar_mean']:.4f} leak_hit@{args.topk}={val_metrics[f'leak_acc_top{args.topk}']:.4f} "
-            f"det_f1={val_metrics.get('det_f1', 0.0):.4f} det_p={val_metrics.get('det_precision', 0.0):.4f} det_r={val_metrics.get('det_recall', 0.0):.4f} ",
-            end=" "
-        )
-        if "atd" in evaluator.metric_groups:
-            print(f"ATD={val_metrics['atd_mean_m']:.4f}", end=" ")
-        if "success" in evaluator.metric_groups:
-            for r in evaluator.success_radii_m:
-                print(f"success_at_{int(r)}={val_metrics[f'success_at_{int(r)}']:.4f}", end=" ")
-        if "accuracy_i" in evaluator.metric_groups:
-            for ii in evaluator.accuracy_is:
-                print(f"accuracy_{int(ii)}={val_metrics[f'accuracy_{int(ii)}']:.4f}", end=" ")
-        print()
+        if not args.quiet:
+            print(
+                f"{now()} [detector][epoch {epoch:02d}] done. "
+                f"train_loss={train_loss:.6f} "
+                f"leak_ar={val_metrics['ar_mean']:.4f} leak_hit@{args.topk}={val_metrics[f'leak_acc_top{args.topk}']:.4f} "
+                f"det_f1={val_metrics.get('det_f1', 0.0):.4f} det_p={val_metrics.get('det_precision', 0.0):.4f} det_r={val_metrics.get('det_recall', 0.0):.4f} ",
+                end=" "
+            )
+            if "atd" in evaluator.metric_groups:
+                print(f"ATD={val_metrics['atd_mean_m']:.4f}", end=" ")
+            if "success" in evaluator.metric_groups:
+                for r in evaluator.success_radii_m:
+                    print(f"success_at_{int(r)}={val_metrics[f'success_at_{int(r)}']:.4f}", end=" ")
+            if "accuracy_i" in evaluator.metric_groups:
+                for ii in evaluator.accuracy_is:
+                    print(f"accuracy_{int(ii)}={val_metrics[f'accuracy_{int(ii)}']:.4f}", end=" ")
+            print()
         
         ckpt = {
             "epoch": epoch,
@@ -358,12 +370,16 @@ def main() -> None:
         if val_metrics["acc_top1"] > best_acc:
             best_acc = val_metrics["acc_top1"]
             torch.save(ckpt, best_path)
-            print(f"{now()} [detector] new best: acc_top1={best_acc:.4f} -> {best_path.name}")
+            if not args.quiet: print(f"{now()} [detector] new best: acc_top1={best_acc:.4f} -> {best_path.name}")
 
     # final test using best
     best_ckpt = torch.load(best_path, map_location=device, weights_only=False)
     detector.load_state_dict(best_ckpt["detector_state"])
     test_metrics = evaluator.evaluate(test_loader)
+    print(f"{now()} [detector] model config: "
+          f"sensor_hidden={args.dt_sensor_hidden} node_hidden={args.dt_node_hidden} gnn_layers={args.dt_gnn_layers} "
+          f"head_hidden={args.dt_head_hidden} dropout={args.dt_dropout:.2f}"
+    )
     print(
         f"{now()} [detector] TEST: "
         f"leak_ar={test_metrics['ar_mean']:.4f} leak_hit@{args.topk}={test_metrics[f'leak_acc_top{args.topk}']:.4f} "
@@ -382,7 +398,7 @@ def main() -> None:
             print(f"accuracy_{int(ii)}={test_metrics[f'accuracy_{int(ii)}']:.4f}", end=" ")
     print()
     
-    print(f"{now()} [detector] saved: {best_path.name}, {last_path.name}, meta.json")
+    if not args.quiet: print(f"{now()} [detector] saved: {best_path.name}, {last_path.name}, meta.json")
 
 
 if __name__ == "__main__":

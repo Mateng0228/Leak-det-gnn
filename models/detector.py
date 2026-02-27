@@ -127,7 +127,8 @@ class LeakDetector(nn.Module):
         pipe_ids_in_order: Sequence[str],
         sensor_hidden: int = 64,
         node_hidden: int = 64,
-        gnn_layers: int = 2,
+        gnn_layers: int = 3,
+        head_hidden: int = 256,
         dropout: float = 0.1,
         use_time: bool = True,
         include_links: Sequence[str] = ("PIPES", "PUMPS", "VALVES"),
@@ -164,8 +165,8 @@ class LeakDetector(nn.Module):
         )
         self.dropout = nn.Dropout(dropout)
 
-        self.edge_head = EdgeHead(node_hidden, hidden_dim=128, dropout=dropout)
-        self.noleak_head = NoLeakHead(node_hidden, hidden_dim=128, dropout=dropout)
+        self.edge_head = EdgeHead(node_hidden, hidden_dim=head_hidden, dropout=dropout)
+        self.noleak_head = NoLeakHead(node_hidden, hidden_dim=head_hidden, dropout=dropout)
 
     def forward(self, residual: torch.Tensor, tfeat: Optional[torch.Tensor] = None) -> torch.Tensor:
         B, L, S = residual.shape
