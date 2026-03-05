@@ -255,7 +255,7 @@ class DetectorEvaluator:
         self.success_radii_m = [float(x) for x in success_radii_m]
         self.accuracy_is = [int(i) for i in accuracy_is]
         self.residual_builder = build_residual_sequence_from_segment
-        print(f"{now()} [metric_evaluator] building evaluator for metrics: {self.metric_groups}.")
+        # print(f"{now()} [metric_evaluator] building evaluator for metrics: {self.metric_groups}.")
 
         self.oracle: Optional[PipeDistanceOracle] = None
         if ({"atd", "success", "accuracy_i"} & self.metric_groups):

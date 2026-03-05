@@ -33,7 +33,18 @@ def set_seed(seed: int) -> None:
 
 def pick_device(device: str) -> torch.device:
     if device == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if not torch.cuda.is_available():
+            return torch.device("cpu")
+
+        gpu_memory = []
+        for i in range(torch.cuda.device_count()):
+            free_mem, total_mem = torch.cuda.mem_get_info(i)
+            used_mem = total_mem - free_mem
+            gpu_memory.append(used_mem)
+        gpu_id = gpu_memory.index(min(gpu_memory))
+        # print(f"[Device] Auto-selected GPU: cuda:{gpu_id}")
+        return torch.device(f"cuda:{gpu_id}")
+
     return torch.device(device)
 
 
@@ -134,6 +145,7 @@ def main() -> None:
     ap.add_argument("--inp_path", type=str, required=True, help="Path to EPANET .inp file")
     ap.add_argument("--predictor_ckpt", type=str, required=True, help="Path to trained predictor checkpoint")
     ap.add_argument("--out_dir", type=str, required=True, help="Output directory for detector checkpoints/logs")
+    ap.add_argument("--out_suffix", type=str, default="", help="Additional suffix for output files")
 
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--steps_per_epoch", type=int, default=120000)
@@ -146,7 +158,7 @@ def main() -> None:
 
     ap.add_argument("--dt_sensor_hidden", type=int, default=64)
     ap.add_argument("--dt_node_hidden", type=int, default=64)
-    ap.add_argument("--dt_gnn_layers", type=int, default=3)
+    ap.add_argument("--dt_gnn_layers", type=int, default=6)
     ap.add_argument("--dt_head_hidden", type=int, default=256)
     ap.add_argument("--dt_dropout", type=float, default=0.1)
 
@@ -163,6 +175,7 @@ def main() -> None:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    out_suffix = f"_{args.out_suffix}" if args.out_suffix else ""
 
     set_seed(args.seed)
     device = pick_device(args.device)
@@ -276,10 +289,9 @@ def main() -> None:
         # success_radii_m=(100,), accuracy_is = (1, 5,)
     )
 
-    best_acc = -1.0
-    best_path = out_dir / "detector_best.ckpt"
-    last_path = out_dir / "detector_last.ckpt"
-    meta_path = out_dir / "detector_meta.json"
+    best_path = out_dir / f"detector_best{out_suffix}.ckpt"
+    last_path = out_dir / f"detector_last{out_suffix}.ckpt"
+    meta_path = out_dir / f"detector_meta{out_suffix}.json"
 
     meta = {
         "inp_path": str(args.inp_path),
@@ -298,6 +310,8 @@ def main() -> None:
 
     if not args.quiet:
         print(f"{now()} [detector] start training: epochs={args.epochs}, steps/epoch={args.steps_per_epoch}, batch={args.batch_size}")
+    
+    best_score = -1.0
     global_step = 0
     for epoch in range(1, args.epochs + 1):
         detector.train()
@@ -366,11 +380,12 @@ def main() -> None:
         }
         torch.save(ckpt, last_path)
 
-        # select by overall top1 acc
-        if val_metrics["acc_top1"] > best_acc:
-            best_acc = val_metrics["acc_top1"]
+        # select best model by success@300
+        cur_score = val_metrics["success_at_300_e2e"]
+        if cur_score > best_score:
+            best_score = cur_score
             torch.save(ckpt, best_path)
-            if not args.quiet: print(f"{now()} [detector] new best: acc_top1={best_acc:.4f} -> {best_path.name}")
+            if not args.quiet: print(f"{now()} [detector] new best: success_at_300={best_score:.4f} -> {best_path.name}")
 
     # final test using best
     best_ckpt = torch.load(best_path, map_location=device, weights_only=False)
@@ -392,7 +407,7 @@ def main() -> None:
         print(f"ATD={test_metrics['atd_mean_m']:.4f}", end=" ")
     if "success" in evaluator.metric_groups:
         for r in evaluator.success_radii_m:
-            print(f"success_at_{int(r)}={test_metrics[f'success_at_{int(r)}']:.4f}", end=" ")
+            print(f"success_at_{int(r)}={test_metrics[f'success_at_{int(r)}_e2e']:.4f}", end=" ")
     if "accuracy_i" in evaluator.metric_groups:
         for ii in evaluator.accuracy_is:
             print(f"accuracy_{int(ii)}={test_metrics[f'accuracy_{int(ii)}']:.4f}", end=" ")

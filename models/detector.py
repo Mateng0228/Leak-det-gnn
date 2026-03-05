@@ -127,7 +127,7 @@ class LeakDetector(nn.Module):
         pipe_ids_in_order: Sequence[str],
         sensor_hidden: int = 64,
         node_hidden: int = 64,
-        gnn_layers: int = 3,
+        gnn_layers: int = 6,
         head_hidden: int = 256,
         dropout: float = 0.1,
         use_time: bool = True,
