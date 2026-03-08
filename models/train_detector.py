@@ -155,6 +155,7 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--weight_decay", type=float, default=1e-4)
     ap.add_argument("--grad_clip", type=float, default=1.0)
+    ap.add_argument("--loc_loss_weight", type=float, default=1.0)
 
     ap.add_argument("--dt_sensor_hidden", type=int, default=64)
     ap.add_argument("--dt_node_hidden", type=int, default=64)
@@ -278,15 +279,15 @@ def main() -> None:
     ).to(device)
 
     opt = torch.optim.AdamW(detector.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    loss_fn = nn.CrossEntropyLoss()
+    det_loss_fn = nn.BCEWithLogitsLoss()
+    loc_loss_fn = nn.CrossEntropyLoss()
 
     # Evaluator construction
     evaluator = DetectorEvaluator(
-        predictor=predictor, detector=detector, device=device, l_pred=args.l_pred, l_det=args.l_det,
-        metric_groups=("basic", "binary", "bucket", "atd", "success", "accuracy_i"),
+        predictor=predictor, detector=detector, device=device, l_pred=args.l_pred, l_det=args.l_det, det_threshold=0.5,
+        metric_groups=("basic", "binary", "bucket", "atd", "success"),
         topk=args.topk,
         inp_path=args.inp_path, pipe_ids_in_order=pipe_ids_in_order,
-        # success_radii_m=(100,), accuracy_is = (1, 5,)
     )
 
     best_path = out_dir / f"detector_best{out_suffix}.ckpt"
@@ -315,8 +316,8 @@ def main() -> None:
     global_step = 0
     for epoch in range(1, args.epochs + 1):
         detector.train()
-        running = 0.0
-        seen = 0
+        running, running_det, running_loc = 0.0, 0.0, 0.0
+        seen, seen_loc = 0, 0
 
         for it, batch in enumerate(train_loader, start=1):
             noisy_seg = batch["noisy_seg"].to(device)
@@ -332,8 +333,21 @@ def main() -> None:
                 )
             tfeat = time_seg[:, args.l_pred:, :]
 
-            logits = detector(residual, tfeat)
-            loss = loss_fn(logits, label)
+            out = detector(residual, tfeat)
+            pipe_logits = out["pipe_logits"]   # (B, P)
+            det_logit = out["det_logit"]       # (B,)
+            # detection target: leak=1, noleak=0
+            num_pipes = pipe_logits.size(1)
+            no_leak_class = num_pipes
+            y_det = (label != no_leak_class).float()
+            loss_det = det_loss_fn(det_logit, y_det)
+            # localization target: only on leak samples
+            leak_mask = (label != no_leak_class)
+            if leak_mask.any():
+                loss_loc = loc_loss_fn(pipe_logits[leak_mask], label[leak_mask])
+            else:
+                loss_loc = pipe_logits.sum() * 0.0  # keep graph on correct device/dtype
+            loss = loss_det + args.loc_loss_weight * loss_loc
 
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -342,12 +356,19 @@ def main() -> None:
             opt.step()
 
             running += loss.item() * noisy_seg.size(0)
+            running_det += loss_det.item() * noisy_seg.size(0)
             seen += noisy_seg.size(0)
-            global_step += 1
+            if leak_mask.any():
+                n_leak = int(leak_mask.sum().item())
+                running_loc += loss_loc.item() * n_leak
+                seen_loc += n_leak
 
+            global_step += 1
             if not args.quiet and (it % args.log_every) == 0:
-                avg = running / max(seen, 1)
-                print(f"{now()} [detector][epoch {epoch:02d}] step {it:05d}/{len(train_loader):05d} loss={avg:.6f}")
+                loss_avg = running / max(seen, 1)
+                loss_det_avg = running_det / max(seen, 1)
+                loss_loc_avg = running_loc / max(seen_loc, 1)
+                print(f"{now()} [detector][epoch {epoch:02d}] step {it:05d}/{len(train_loader):05d} loss={loss_avg:.6f}, loss_det={loss_det_avg:.6f}, loss_loc={loss_loc_avg:.6f} (seen={seen}, seen_loc={seen_loc})")
 
         train_loss = running / max(seen, 1)
         val_metrics = evaluator.evaluate(val_loader)

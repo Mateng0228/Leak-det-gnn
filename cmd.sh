@@ -47,6 +47,7 @@
 #   --detector_ckpt results/L-TOWN-A/detector_best_layer2.ckpt \
 #   --dt_gnn_layers 2
 
+
 python -u -m models.train_detector \
   --leak_root data/simulate/L-TOWN-A/leakage/dataset_v1 \
   --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
@@ -55,6 +56,4 @@ python -u -m models.train_detector \
   --epochs 10 \
   --steps_per_epoch 100000 \
   --batch_size 256 \
-  --dt_gnn_layers 2 \
-  --seed 2026 \
   --quiet

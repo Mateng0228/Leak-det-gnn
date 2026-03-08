@@ -235,19 +235,21 @@ class DetectorEvaluator:
         *,
         l_pred: int,
         l_det: int,
+        det_threshold: float = 0.5,
         topk: int = 5,
         metric_groups: Sequence[str] = ("basic", "binary", "bucket"),
         # distance metrics config
         inp_path: Optional[str | Path] = None,
         pipe_ids_in_order: Optional[Sequence[str]] = None,
-        success_radii_m: Sequence[float] = (50.0, 100.0, 300.0),
-        accuracy_is: Sequence[int] = (1, 5, 10, 20),
+        success_radii_m: Sequence[float] = (50.0, 300.0),
+        accuracy_is: Sequence[int] = (1, 5, 20),
     ) -> None:
         self.predictor = predictor
         self.detector = detector
         self.device = device
         self.l_pred = int(l_pred)
         self.l_det = int(l_det)
+        self.det_threshold = float(det_threshold)
         self.topk = int(topk)
         self.metric_groups = set(metric_groups) | {"basic"}
         self.inp_path = inp_path
@@ -265,11 +267,25 @@ class DetectorEvaluator:
             if "accuracy_i" in self.metric_groups:
                 self.oracle.ensure_pipe_matrix()
 
+    def _forward_detector(self, residual: torch.Tensor, tfeat: torch.Tensor):
+        out = self.detector(residual, tfeat)
+        pipe_logits = out["pipe_logits"]
+        det_logit = out["det_logit"]
+
+        if pipe_logits.ndim != 2:
+            raise ValueError(f"pipe_logits must be (B, P), got shape={tuple(pipe_logits.shape)}")
+        if det_logit.ndim == 2 and det_logit.size(-1) == 1:
+            det_logit = det_logit.squeeze(-1)
+        if det_logit.ndim != 1:
+            raise ValueError(f"det_logit must be (B,), got shape={tuple(det_logit.shape)}")
+
+        return pipe_logits, det_logit
+
     @torch.no_grad()
     def evaluate(self, loader: Iterable[Dict[str, Any]]) -> Dict[str, float]:
         self.predictor.eval()
         self.detector.eval()
-
+        
         total = 0
         correct1 = 0
         correctk = 0
@@ -289,79 +305,93 @@ class DetectorEvaluator:
         pre_total = 0
         noleak_only_total = 0
 
-        # Bucket stats
+        # bucket stats
         buckets = ["early", "late", "pre", "noleak"]
         b_total = {b: 0 for b in buckets}
         b_correct1 = {b: 0 for b in buckets}
         b_correctk = {b: 0 for b in buckets}
         b_pred_as_noleak = {b: 0 for b in buckets}
 
-        # Distance metrics
+        # ranking
+        ar_ranks: List[int] = []
+
+        # distance-based metrics
         atd_vals: List[float] = []
         success_hits = {r: 0 for r in self.success_radii_m}
-        acc_i_hits = {i: 0 for i in self.accuracy_is}
-
-        # AR (Average Rank) for leak localization (rank of true pipe among pipe logits, 1=best)
-        ar_ranks: List[int] = []
+        acc_i_hits = {ii: 0 for ii in self.accuracy_is}
 
         for batch in loader:
             noisy_seg = batch["noisy_seg"].to(self.device)
             time_seg = batch["time_seg"].to(self.device)
             label = torch.as_tensor(batch["label"], device=self.device, dtype=torch.long)
-
             bucket_list = batch.get("bucket", None)
-            if bucket_list is None:
-                bucket_list = ["unknown"] * label.numel()
 
-            num_classes = batch.get("num_classes", None)
-            if isinstance(num_classes, (list, tuple)):
-                num_classes = int(num_classes[0])
-            elif torch.is_tensor(num_classes):
-                num_classes = int(num_classes[0].item())
-            else:
-                num_classes = None
-
-            residual = self.residual_builder(self.predictor, noisy_seg, time_seg, l_pred=self.l_pred, l_det=self.l_det, device=self.device)
+            residual = self.residual_builder(self.predictor, noisy_seg, time_seg, self.l_pred, self.l_det, self.device)
             tfeat = time_seg[:, self.l_pred:, :]
-            logits = self.detector(residual, tfeat)
+            pipe_logits, det_logit = self._forward_detector(residual, tfeat)
 
-            if num_classes is None:
-                num_classes = int(logits.size(-1))
-            no_leak_class = num_classes - 1
+            B = label.numel()
+            num_pipes = int(pipe_logits.size(-1))
+            no_leak_class = num_pipes
 
-            pred1 = logits.argmax(dim=-1)
-            total += label.numel()
+            p_det = torch.sigmoid(det_logit)                 # (B,)
+            pred_is_leak = (p_det >= self.det_threshold)     # (B,)
+            pred_pipe = pipe_logits.argmax(dim=-1)           # (B,)
+
+            pred1 = torch.where(
+                pred_is_leak,
+                pred_pipe,
+                torch.full_like(pred_pipe, no_leak_class)
+            )
+
+            k = min(self.topk, num_pipes)
+            topk_idx = pipe_logits.topk(k=k, dim=-1).indices   # only among pipes
+
+            total += B
             correct1 += int((pred1 == label).sum().item())
 
-            k = min(self.topk, logits.size(-1))
-            topk_idx = logits.topk(k=k, dim=-1).indices
-            correctk += int((topk_idx == label.unsqueeze(1)).any(dim=1).sum().item())
+            # overall acc_topk:
+            # - leak sample: true pipe in pipe top-k
+            # - no-leak sample: predict no-leak
+            mask_nl = (label == no_leak_class)
+            mask_leak = ~mask_nl
+
+            correctk_batch = 0
+            if mask_leak.any():
+                correctk_batch += int(
+                    (topk_idx[mask_leak] == label[mask_leak].unsqueeze(1)).any(dim=1).sum().item()
+                )
+            if mask_nl.any():
+                correctk_batch += int((pred1[mask_nl] == no_leak_class).sum().item())
+            correctk += correctk_batch
 
             # no-leak acc
-            mask_nl = (label == no_leak_class)
             if mask_nl.any():
                 nl_total += int(mask_nl.sum().item())
                 nl_correct += int((pred1[mask_nl] == label[mask_nl]).sum().item())
 
             # leak-only
-            mask_leak = ~mask_nl
             if mask_leak.any():
                 leak_total += int(mask_leak.sum().item())
                 leak_correct1 += int((pred1[mask_leak] == label[mask_leak]).sum().item())
-                leak_correctk += int((topk_idx[mask_leak] == label[mask_leak].unsqueeze(1)).any(dim=1).sum().item())
-            
-            # AR: rank of the true pipe among pipe logits (exclude no-leak class)
-            C = no_leak_class
-            pipe_logits = logits[:, :C]
-            order = torch.argsort(pipe_logits, dim=1, descending=True)
-            inv = torch.empty_like(order)
-            inv.scatter_(1, order, torch.arange(C, device=pipe_logits.device).unsqueeze(0).expand(order.size(0), -1))
-            if mask_leak.any():
-                ranks_1based = inv.gather(1, label.clamp_max(C-1).unsqueeze(1)).squeeze(1) + 1
-                ar_ranks.extend(ranks_1based[mask_leak].detach().cpu().to(torch.int32).tolist())
+                leak_correctk += int(
+                    (topk_idx[mask_leak] == label[mask_leak].unsqueeze(1)).any(dim=1).sum().item()
+                )
 
-            # binary detection
-            pred_is_leak = (pred1 != no_leak_class)
+                # AR: rank of true pipe among pipe logits
+                order = torch.argsort(pipe_logits[mask_leak], dim=1, descending=True)
+                inv = torch.empty_like(order)
+                inv.scatter_(
+                    1,
+                    order,
+                    torch.arange(order.size(1), device=pipe_logits.device)
+                    .unsqueeze(0)
+                    .expand(order.size(0), -1),
+                )
+                ranks_1based = inv.gather(1, label[mask_leak].unsqueeze(1)).squeeze(1) + 1
+                ar_ranks.extend(ranks_1based.detach().cpu().to(torch.int32).tolist())
+
+            # binary detection (directly from detection head)
             true_is_leak = (label != no_leak_class)
             tp += int((pred_is_leak & true_is_leak).sum().item())
             fp += int((pred_is_leak & ~true_is_leak).sum().item())
@@ -372,35 +402,43 @@ class DetectorEvaluator:
                 leak_pred_as_noleak += int((~pred_is_leak & true_is_leak).sum().item())
 
             # buckets
-            if "bucket" in self.metric_groups:
-                for i in range(label.numel()):
+            if "bucket" in self.metric_groups and bucket_list is not None:
+                for i in range(B):
                     b = str(bucket_list[i])
                     if b in b_total:
                         b_total[b] += 1
                         b_correct1[b] += int(pred1[i].item() == label[i].item())
-                        b_correctk[b] += int((topk_idx[i] == label[i]).any().item())
+
+                        if label[i].item() == no_leak_class:
+                            b_correctk[b] += int(pred1[i].item() == no_leak_class)
+                        else:
+                            b_correctk[b] += int((topk_idx[i] == label[i]).any().item())
+
                         b_pred_as_noleak[b] += int(pred1[i].item() == no_leak_class)
 
-                for i in range(label.numel()):
+                for i in range(B):
                     b = str(bucket_list[i])
                     if label[i].item() == no_leak_class and pred1[i].item() != no_leak_class:
                         if b == "pre":
                             pre_false_alarm += 1
                         elif b == "noleak":
                             noleak_false_alarm += 1
+
                 pre_total += int(sum(1 for b in bucket_list if str(b) == "pre"))
                 noleak_only_total += int(sum(1 for b in bucket_list if str(b) == "noleak"))
 
             # distance metrics (leak samples only)
             if self.oracle is not None and ({"atd", "success", "accuracy_i"} & self.metric_groups):
-                for i in range(label.numel()):
+                for i in range(B):
                     y = int(label[i].item())
                     if y == no_leak_class:
                         continue
-                    p_pred = int(pred1[i].item())
-                    if p_pred == no_leak_class:
+
+                    if not bool(pred_is_leak[i].item()):
                         d = float("inf")
+                        p_pred = None
                     else:
+                        p_pred = int(pred_pipe[i].item())
                         d = float(self.oracle.pipe_distance(y, p_pred))
 
                     if "atd" in self.metric_groups:
@@ -411,7 +449,7 @@ class DetectorEvaluator:
                             if d <= r:
                                 success_hits[r] += 1
 
-                    if "accuracy_i" in self.metric_groups and p_pred != no_leak_class:
+                    if "accuracy_i" in self.metric_groups and p_pred is not None:
                         ranks = self.oracle.pipe_rank[p_pred]
                         for ii in self.accuracy_is:
                             if ii > 0 and y in ranks[:ii]:
@@ -524,47 +562,45 @@ class DetectorEvaluator:
         for bi, batch in enumerate(loader):
             if bi >= max_batches:
                 break
-
+            
             noisy_seg = batch["noisy_seg"].to(self.device)
             time_seg = batch["time_seg"].to(self.device)
             label = torch.as_tensor(batch["label"], device=self.device, dtype=torch.long)
-
             bucket_list = batch.get("bucket", None)
             scenario_id_list = batch.get("scenario_id", None)
-
-            # infer no-leak class for this loader
-            num_classes = batch.get("num_classes", None)
-            if isinstance(num_classes, (list, tuple)):
-                num_classes = int(num_classes[0])
-            elif torch.is_tensor(num_classes):
-                num_classes = int(num_classes[0].item())
-            else:
-                num_classes = None
-
+        
             residual = self.residual_builder(self.predictor, noisy_seg, time_seg, self.l_pred, self.l_det, self.device)
             tfeat = time_seg[:, self.l_pred:, :]
-            logits = self.detector(residual, tfeat)
-
-            if num_classes is None:
-                num_classes = int(logits.size(-1))
-            no_leak_class = num_classes - 1
-
-            pred1 = logits.argmax(dim=-1)
-
+            pipe_logits, det_logit = self._forward_detector(residual, tfeat)
+        
+            num_pipes = int(pipe_logits.size(-1))
+            no_leak_class = num_pipes
+        
+            p_det = torch.sigmoid(det_logit)
+            pred_is_leak = (p_det >= self.det_threshold)
+            pred_pipe = pipe_logits.argmax(dim=-1)
+        
+            pred1 = torch.where(
+                pred_is_leak,
+                pred_pipe,
+                torch.full_like(pred_pipe, no_leak_class)
+            )
+        
             B = label.numel()
             for i in range(B):
                 y = int(label[i].item())
                 if y == no_leak_class:
                     continue  # rank only leak samples
-
-                p = int(pred1[i].item())
-                if p == no_leak_class:
+                
+                if not bool(pred_is_leak[i].item()):
                     if not include_pred_noleak_in_rank:
                         continue
+                    p = no_leak_class
                     dist = float("inf")
                 else:
+                    p = int(pred_pipe[i].item())
                     dist = float(oracle.pipe_distance(y, p))
-
+        
                 b = str(bucket_list[i]) if bucket_list is not None else "unknown"
                 sid = str(scenario_id_list[i]) if scenario_id_list is not None else None
                 candidates.append((dist, y, p, b, sid, no_leak_class))

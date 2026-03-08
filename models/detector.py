@@ -88,7 +88,7 @@ class EdgeHead(nn.Module):
         return self.mlp(feat).squeeze(-1)  # (B,P)
 
 
-class NoLeakHead(nn.Module):
+class DetectionHead(nn.Module):
     def __init__(self, node_dim: int, hidden_dim: int = 128, dropout: float = 0.1) -> None:
         super().__init__()
         self.mlp = nn.Sequential(
@@ -166,7 +166,7 @@ class LeakDetector(nn.Module):
         self.dropout = nn.Dropout(dropout)
 
         self.edge_head = EdgeHead(node_hidden, hidden_dim=head_hidden, dropout=dropout)
-        self.noleak_head = NoLeakHead(node_hidden, hidden_dim=head_hidden, dropout=dropout)
+        self.det_head = DetectionHead(node_hidden, hidden_dim=head_hidden, dropout=dropout)
 
     def forward(self, residual: torch.Tensor, tfeat: Optional[torch.Tensor] = None) -> torch.Tensor:
         B, L, S = residual.shape
@@ -211,9 +211,9 @@ class LeakDetector(nn.Module):
         h_v = h_nodes[:, v, :]
         pipe_logits = self.edge_head(h_u, h_v)  # (B,P)
 
-        # No-leak logit with global pooling
+        # Detection logit with global pooling
         batch = torch.arange(B, device=device).repeat_interleave(N)  # (B*N,)
         pooled = global_mean_pool(x, batch)  # (B,D)
-        noleak_logit = self.noleak_head(pooled).unsqueeze(-1)  # (B,1)
+        det_logit = self.det_head(pooled)  # (B,)
 
-        return torch.cat([pipe_logits, noleak_logit], dim=-1)  # (B,P+1)
+        return {"pipe_logits": pipe_logits, "det_logit": det_logit}
