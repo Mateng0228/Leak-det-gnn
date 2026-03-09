@@ -1,6 +1,6 @@
 """
 A configurable evaluator for the WDN leak detector. 
-Supports: basic, binary, bucket, atd, success, accuracy_i
+Supports: basic, binary, bucket, atd, success, accuracy_i, spatial
 """
 from __future__ import annotations
 import heapq
@@ -70,6 +70,28 @@ def _dijkstra(adj: List[List[Tuple[int, float]]], start: int) -> np.ndarray:
             if nd < dist[v]:
                 dist[v] = nd
                 heapq.heappush(pq, (float(nd), v))
+    return dist.astype(np.float32, copy=False)
+
+
+def _multi_source_dijkstra(adj: List[List[Tuple[int, float]]], starts: Sequence[int]) -> np.ndarray:
+    n = len(adj)
+    dist = np.full(n, np.inf, dtype=np.float64)
+    pq: List[Tuple[float, int]] = []
+
+    for s in starts:
+        dist[int(s)] = 0.0
+        heapq.heappush(pq, (0.0, int(s)))
+
+    while pq:
+        d, u = heapq.heappop(pq)
+        if d > dist[u]:
+            continue
+        for v, w in adj[u]:
+            nd = d + float(w)
+            if nd < dist[v]:
+                dist[v] = nd
+                heapq.heappush(pq, (float(nd), int(v)))
+
     return dist.astype(np.float32, copy=False)
 
 
@@ -243,6 +265,7 @@ class DetectorEvaluator:
         pipe_ids_in_order: Optional[Sequence[str]] = None,
         success_radii_m: Sequence[float] = (50.0, 300.0),
         accuracy_is: Sequence[int] = (1, 5, 20),
+        distance_bins: Sequence[float] = (0.0, 100.0, 300.0, 600.0),
     ) -> None:
         self.predictor = predictor
         self.detector = detector
@@ -256,16 +279,33 @@ class DetectorEvaluator:
         self.pipe_ids_in_order = pipe_ids_in_order
         self.success_radii_m = [float(x) for x in success_radii_m]
         self.accuracy_is = [int(i) for i in accuracy_is]
+        self.sensor_dist_bins_m = [float(x) for x in distance_bins]
+        self.pipe_to_sensor_dist_m: Optional[np.ndarray] = None
+        self.pipe_sensor_bin: Optional[np.ndarray] = None
         self.residual_builder = build_residual_sequence_from_segment
         # print(f"{now()} [metric_evaluator] building evaluator for metrics: {self.metric_groups}.")
 
         self.oracle: Optional[PipeDistanceOracle] = None
-        if ({"atd", "success", "accuracy_i"} & self.metric_groups):
+        if ({"atd", "success", "accuracy_i", "spatial"} & self.metric_groups):
             if self.inp_path is None or self.pipe_ids_in_order is None:
                 raise ValueError("Distance metrics requested but inp_path/pipe_ids_in_order not provided.")
             self.oracle = PipeDistanceOracle.build(self.inp_path, self.pipe_ids_in_order)
+
             if "accuracy_i" in self.metric_groups:
                 self.oracle.ensure_pipe_matrix()
+            if "spatial" in self.metric_groups:
+                sensor_node_ids = getattr(self.detector, "sensor_node_ids")
+                sensor_idx = [self.oracle.node_to_idx[s] for s in sensor_node_ids if s in self.oracle.node_to_idx]
+                if len(sensor_idx) > 0:
+                    node_to_sensor = _multi_source_dijkstra(self.oracle.node_adj, sensor_idx)
+                    ends = self.oracle.pipe_ends
+                    plen = self.oracle.pipe_len
+
+                    self.pipe_to_sensor_dist_m = np.minimum(node_to_sensor[ends[:, 0]], node_to_sensor[ends[:, 1]]) + 0.5 * plen
+                    bins = np.asarray(self.sensor_dist_bins_m, dtype=np.float32)
+                    self.pipe_sensor_bin = np.digitize(self.pipe_to_sensor_dist_m, bins, right=False) - 1
+                    self.pipe_sensor_bin = np.clip(self.pipe_sensor_bin, 0, len(bins) - 2).astype(np.int32)
+
 
     def _forward_detector(self, residual: torch.Tensor, tfeat: torch.Tensor):
         out = self.detector(residual, tfeat)
@@ -319,6 +359,18 @@ class DetectorEvaluator:
         atd_vals: List[float] = []
         success_hits = {r: 0 for r in self.success_radii_m}
         acc_i_hits = {ii: 0 for ii in self.accuracy_is}
+
+        #spatial metrics
+        spatial_enabled = ("spatial" in self.metric_groups) and (self.pipe_sensor_bin is not None)
+        if spatial_enabled:
+            Bn = len(self.sensor_dist_bins_m) - 1
+            sp_total = np.zeros(Bn, dtype=np.int64)
+            sp_detected = np.zeros(Bn, dtype=np.int64)
+            sp_ar_sum = np.zeros(Bn, dtype=np.float64)
+            sp_ar_n = np.zeros(Bn, dtype=np.int64)
+            sp_atd_sum = np.zeros(Bn, dtype=np.float64)
+            sp_atd_n = np.zeros(Bn, dtype=np.int64)
+            sp_success_hits = {r: np.zeros(Bn, dtype=np.int64) for r in self.success_radii_m}
 
         for batch in loader:
             noisy_seg = batch["noisy_seg"].to(self.device)
@@ -390,6 +442,14 @@ class DetectorEvaluator:
                 )
                 ranks_1based = inv.gather(1, label[mask_leak].unsqueeze(1)).squeeze(1) + 1
                 ar_ranks.extend(ranks_1based.detach().cpu().to(torch.int32).tolist())
+                if spatial_enabled:
+                    y_leak = label[mask_leak].detach().cpu().numpy()
+                    leak_bins = self.pipe_sensor_bin[y_leak]
+                    ranks_np = ranks_1based.detach().cpu().numpy()
+                    for bb, rr in zip(leak_bins, ranks_np):
+                        sp_total[bb] += 1
+                        sp_ar_sum[bb] += float(rr)
+                        sp_ar_n[bb] += 1
 
             # binary detection (directly from detection head)
             true_is_leak = (label != no_leak_class)
@@ -428,7 +488,7 @@ class DetectorEvaluator:
                 noleak_only_total += int(sum(1 for b in bucket_list if str(b) == "noleak"))
 
             # distance metrics (leak samples only)
-            if self.oracle is not None and ({"atd", "success", "accuracy_i"} & self.metric_groups):
+            if self.oracle is not None and ({"atd", "success", "accuracy_i", "spatial"} & self.metric_groups):
                 for i in range(B):
                     y = int(label[i].item())
                     if y == no_leak_class:
@@ -454,6 +514,17 @@ class DetectorEvaluator:
                         for ii in self.accuracy_is:
                             if ii > 0 and y in ranks[:ii]:
                                 acc_i_hits[ii] += 1
+                    
+                    if spatial_enabled:
+                        bb = int(self.pipe_sensor_bin[y])
+                        if bool(pred_is_leak[i].item()):
+                            sp_detected[bb] += 1
+                        if math.isfinite(d):
+                            sp_atd_sum[bb] += float(d)
+                            sp_atd_n[bb] += 1
+                            for r in self.success_radii_m:
+                                if d <= r:
+                                    sp_success_hits[r][bb] += 1
 
         def safe_div(a: float, b: float) -> float:
             return float(a / b) if b > 0 else 0.0
@@ -517,6 +588,22 @@ class DetectorEvaluator:
         if "accuracy_i" in self.metric_groups:
             for ii in self.accuracy_is:
                 out[f"accuracy_{int(ii)}"] = safe_div(acc_i_hits[ii], leak_total)
+        
+        if spatial_enabled:
+            for b in range(len(self.sensor_dist_bins_m) - 1):
+                lo = self.sensor_dist_bins_m[b]
+                hi = self.sensor_dist_bins_m[b + 1]
+                hi_name = "inf" if not math.isfinite(hi) else str(int(hi))
+                prefix = f"spatial_{int(lo)}_{hi_name}"
+
+                out[f"{prefix}_n"] = float(sp_total[b])
+                out[f"{prefix}_detected_rate"] = safe_div(sp_detected[b], sp_total[b])
+                out[f"{prefix}_ar_mean"] = safe_div(sp_ar_sum[b], sp_ar_n[b])
+                out[f"{prefix}_atd_mean_m"] = safe_div(sp_atd_sum[b], sp_atd_n[b]) if sp_atd_n[b] > 0 else float("inf")
+
+                for r in self.success_radii_m:
+                    out[f"{prefix}_success_at_{int(r)}"] = safe_div(sp_success_hits[r][b], sp_detected[b])
+                    out[f"{prefix}_success_at_{int(r)}_e2e"] = safe_div(sp_success_hits[r][b], sp_total[b])
 
         return out
 
