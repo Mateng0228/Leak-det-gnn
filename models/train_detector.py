@@ -222,7 +222,7 @@ def _print_eval_metrics(prefix, metrics, evaluator, topk, bins_m: List) -> None:
     print(
         f"{prefix} "
         f"leak_ar={metrics['ar_mean']:.4f} leak_hit@{topk}={metrics[f'leak_acc_top{topk}']:.4f} "
-        f"det_f1={metrics.get('det_f1', 0.0):.4f} det_p={metrics.get('det_p', 0.0):.4f} det_r={metrics.get('det_recall', 0.0):.4f} ",
+        f"det_f1={metrics.get('det_f1', 0.0):.4f} det_p={metrics.get('det_precision', 0.0):.4f} det_r={metrics.get('det_recall', 0.0):.4f} ",
         end="",
     )
     if "atd" in evaluator.metric_groups:
@@ -292,6 +292,9 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--dist_weight_scale_m", type=float, default=100.0, help="Growth scale s in tail-only log weighting.")
     ap.add_argument("--dist_eval_bins_m", type=str, default="0,100,300,450,600")
 
+    ap.add_argument("--dt_use_node_static", action="store_true")
+    ap.add_argument("--dt_use_pipe_static", action="store_true")
+    ap.add_argument("--dt_use_jk", type=str, default="none", choices=["none", "concat"], help="Jumping Knowledge mode for detector.")
     ap.add_argument("--dt_sensor_hidden", type=int, default=64)
     ap.add_argument("--dt_node_hidden", type=int, default=64)
     ap.add_argument("--dt_gnn_layers", type=int, default=6)
@@ -403,12 +406,11 @@ def build_training_objects(args, device, predictor, sensor_ids, pipe_ids_in_orde
         inp_path=args.inp_path,
         sensor_node_ids=sensor_ids, # CSV columns are node IDs
         pipe_ids_in_order=pipe_ids_in_order, # aligns with dataset label indices
-        sensor_hidden=args.dt_sensor_hidden,
-        node_hidden=args.dt_node_hidden,
+        sensor_hidden=args.dt_sensor_hidden, node_hidden=args.dt_node_hidden, head_hidden=args.dt_head_hidden, dropout=args.dt_dropout,
         gnn_layers=args.dt_gnn_layers,
-        head_hidden=args.dt_head_hidden,
-        dropout=args.dt_dropout,
         use_time=True,
+        use_node_static=args.dt_use_node_static, use_pipe_static=args.dt_use_pipe_static,
+        use_jk=args.dt_use_jk,
     ).to(device)
 
     # optimizer and loss function
@@ -440,6 +442,9 @@ def build_training_objects(args, device, predictor, sensor_ids, pipe_ids_in_orde
 
     if not args.quiet:
         print(f"{now()} [detector] loc_loss_mode={args.loc_loss_mode}")
+        print(f"{now()} [detector] use static node attributes for detector={args.dt_use_node_static}")
+        print(f"{now()} [detector] use static pipe attributes for detector={args.dt_use_pipe_static}")
+        print(f"{now()} [detector] JK mode for detector={args.dt_use_jk}")
         if args.loc_loss_mode == "dist_weight":
             print(f"{now()} [detector] distance weight ref_m={args.dist_weight_ref_m}, scale={args.dist_weight_scale_m}, "
                   f"alpha={args.dist_weight_alpha}, max={args.dist_weight_max}")

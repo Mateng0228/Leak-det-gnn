@@ -15,6 +15,21 @@ _SECTION_RE = re.compile(r"^\s*\[(.+?)\]\s*$")
 def now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+def norm_minmax(x: torch.Tensor, dim=None, eps=1e-8):
+    x_min = x.min(dim=dim, keepdim=True).values if dim is not None else x.min()
+    x_max = x.max(dim=dim, keepdim=True).values if dim is not None else x.max()
+    return (x - x_min) / (x_max - x_min + eps)
+
+
+def norm_zscore(x: torch.Tensor, dim=None, eps=1e-8):
+    if dim is None:
+        std, mean = torch.std_mean(x)
+    else:
+        mean = x.mean(dim=dim, keepdim=True)
+        std = x.std(dim=dim, keepdim=True)
+    return (x - mean) / (std + eps)
+
+
 def parse_epanet_inp(inp_path: str | Path) -> Dict[str, List[str]]:
     """
     Parse an EPANET .inp file into sections -> lines.
@@ -69,6 +84,32 @@ def _parse_links(lines: List[str]) -> Dict[str, Tuple[str, str]]:
     return out
 
 
+def extract_inp_sections(inp_path: str | Path, targets: Sequence[str]) -> Dict[str, List]:
+    "Parse specific sections from an EPANET .inp file"
+    targets = set(t.upper() for t in targets)
+    sections = {t: [] for t in targets}
+    with open(inp_path, "r", encoding="utf-8", errors="ignore") as f:
+        crt_section = None
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            if ';' in line:
+                line = line.split(";", 1)[0].strip()
+                if not line: continue
+            if line.startswith("[") and line.endswith("]"):
+                tmp_section = line[1:-1].upper().strip()
+                if tmp_section in targets:
+                    crt_section = tmp_section
+                else:
+                    crt_section = None
+                continue
+
+            if crt_section is not None:
+                sections[crt_section].append(line)
+    return sections
+            
+
 @dataclass(frozen=True)
 class WDNGraph:
     node_names: List[str]
@@ -78,7 +119,8 @@ class WDNGraph:
     pipe_to_idx: Dict[str, int]
     pipe_ends: np.ndarray  # (P, 2) int64
     # Full topology for message passing
-    edge_index: Any        # torch.LongTensor (2, E)
+    link_endpoints: Dict[str, Tuple[str, str]] # {pipe_name: (n1, n2)}
+    edge_index: torch.Tensor                   # torch.LongTensor (2, E)
 
 
 def build_wdn_graph_from_inp(
@@ -162,8 +204,72 @@ def build_wdn_graph_from_inp(
         pipe_ids=pipe_ids,
         pipe_to_idx=pipe_to_idx,
         pipe_ends=pipe_ends,
+        link_endpoints=link_endpoints,
         edge_index=edge_index,
     )
+
+
+def build_node_attribute(
+    inp_path: str | Path, node_names: List[str], link_endpoints: Dict[str, Tuple[str, str]] | None,
+    types: Sequence[str] = ("coordinate","degree")
+) -> Dict[str, Dict[str, Any]]:
+    types = tuple(t.lower() for t in types)
+    valid_types = {"coordinate", "degree"}
+    unknown = set(types) - valid_types
+    if unknown:
+        raise ValueError(f"Unknown node attr types: {sorted(unknown)}")
+
+    result_map = {node: {t: None for t in types} for node in node_names}
+    if "coordinate" in types:
+        target_lines = extract_inp_sections(inp_path, ["COORDINATES"]).get("COORDINATES")
+        if not target_lines:
+            raise ValueError("inp file must contain COORDINATES section to get the coordinate attribute")
+        for line in target_lines:
+            tokens = line.split()
+            if len(tokens) >= 3:
+                node, x, y = tokens[:3]
+                if node in result_map:
+                    result_map[node]["coordinate"] = (float(x), float(y))
+    if "degree" in types:
+        if link_endpoints is None:
+            raise ValueError("Must provide link_endpoints to get the degree attribute")
+        degree_map = {node: 0 for node in node_names}
+        for n1, n2 in link_endpoints.values():
+            if n1 in degree_map:
+                degree_map[n1] += 1
+            if n2 in degree_map:
+                degree_map[n2] += 1
+        for node, degree in degree_map.items():
+            result_map[node]["degree"] = degree
+    
+    return result_map
+
+
+def build_pipe_attribute(inp_path: str | Path, pipe_names: Sequence[str], types: Sequence[str] = ("length","diameter")) -> Dict[str, Dict[str, Any]]:
+    types = {t.lower() for t in types}
+    valid_types = {"length","diameter"}
+    unknown = types - valid_types
+    if unknown:
+        raise ValueError(f"Unknown pipe attr types: {sorted(unknown)}")
+
+    result_map = {pipe: {t: None for t in types} for pipe in pipe_names}
+    if "length" in types or "diameter" in types:
+        flag_len = "length" in types
+        flag_dia = "diameter" in types
+
+        target_lines = extract_inp_sections(inp_path, ["PIPES"]).get("PIPES")
+        if not target_lines:
+            raise ValueError("inp file must contain PIPES section to get the length or diameter attribute")
+        for line in target_lines:
+            tokens = line.split()
+            if len(tokens) >= 5:
+                pipe_name, _, _, length, diameter = tokens[:5]
+                if pipe_name in result_map:
+                    val_map = result_map[pipe_name]
+                    if flag_len: val_map["length"] = float(length)
+                    if flag_dia: val_map["diameter"] = float(diameter)
+    
+    return result_map
 
 
 def build_residual_sequence_from_segment(

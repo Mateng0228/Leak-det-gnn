@@ -56,4 +56,4 @@ python -u -m models.train_detector \
   --epochs 10 \
   --steps_per_epoch 100000 \
   --batch_size 256 \
-  --quiet
+  --seed 1234 --quiet

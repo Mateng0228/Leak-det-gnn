@@ -6,9 +6,7 @@ Pipeline:
     -> SharedSensorGRUEncoder produces per-sensor embeddings (B, S, d_s)
     -> Scatter to full graph nodes + sensor mask
     -> Spatial GCN layers over full WDN topology
-    -> EdgeHead logits for each pipe in pipe_ids_in_order
-    -> NoLeakHead logit
-    -> concat => logits (B, num_pipes+1)
+    -> logits (B,) + (B, num_pipes)
 
 Important:
 - sensor_node_ids must match CSV columns (node IDs in .inp)
@@ -16,13 +14,15 @@ Important:
 """
 from __future__ import annotations
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import Optional, Sequence, List, Dict
+from statistics import median
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.nn import GCNConv, global_mean_pool
 
-from .utils import WDNGraph, build_wdn_graph_from_inp
+from . import utils
+from .utils import WDNGraph
 
 
 class SharedSensorGRUEncoder(nn.Module):
@@ -74,18 +74,24 @@ class SharedSensorGRUEncoder(nn.Module):
 
 
 class EdgeHead(nn.Module):
-    def __init__(self, node_dim: int, hidden_dim: int = 128, dropout: float = 0.1) -> None:
+    def __init__(self, node_dim: int, pipe_static_dim: int = 0, hidden_dim: int = 128, dropout: float = 0.1) -> None:
         super().__init__()
+        self.pipe_static_dim = int(pipe_static_dim)
         self.mlp = nn.Sequential(
-            nn.Linear(node_dim * 3, hidden_dim),
+            nn.Linear(node_dim * 3 + self.pipe_static_dim, hidden_dim),
             nn.ReLU(),
             nn.Dropout(dropout),
             nn.Linear(hidden_dim, 1),
         )
 
-    def forward(self, h_u: torch.Tensor, h_v: torch.Tensor) -> torch.Tensor:
-        feat = torch.cat([h_u, h_v, (h_u - h_v).abs()], dim=-1)  # (B,P,3D)
-        return self.mlp(feat).squeeze(-1)  # (B,P)
+    def forward(self, h_u: torch.Tensor, h_v: torch.Tensor, pipe_static: Optional[torch.Tensor] = None) -> torch.Tensor:
+        feats = [h_u, h_v, (h_u - h_v).abs()]
+        if self.pipe_static_dim > 0:
+            if pipe_static is None:
+                raise ValueError("pipe_static is required when pipe_static_dim > 0")
+            feats.append(pipe_static)
+        feat = torch.cat(feats, dim=-1)
+        return self.mlp(feat).squeeze(-1)
 
 
 class DetectionHead(nn.Module):
@@ -100,6 +106,72 @@ class DetectionHead(nn.Module):
 
     def forward(self, pooled: torch.Tensor) -> torch.Tensor:
         return self.mlp(pooled).squeeze(-1)  # (B,)
+
+
+def _fill_none_with_median(vals, name: str):
+    "vals: list[Optional[float]] return: list[float]"
+    valid = [float(v) for v in vals if v is not None]
+    if len(valid) == 0:
+        raise ValueError(f"All values of {name} are missing, cannot impute with median.")
+    med = float(median(valid))
+    return [med if v is None else float(v) for v in vals]
+
+
+def _load_node_attribute(inp_path, node_names, node_to_idx, link_endpoints):
+    node_attrs = utils.build_node_attribute(inp_path, node_names, link_endpoints)
+    N = len(node_names)
+
+    coord_xs, coord_ys, degrees = [None] * N, [None] * N, [None] * N
+    if set(node_attrs.keys()) != set(node_to_idx.keys()):
+        raise ValueError("node_attrs and node_to_idx should have the same keys")
+    for node, attr_map in node_attrs.items():
+        nid = node_to_idx[node]
+        coord = attr_map.get("coordinate", None)
+        if coord is not None and len(coord) == 2:
+            x, y = coord
+            coord_xs[nid] = None if x is None else float(x)
+            coord_ys[nid] = None if y is None else float(y)
+        deg = attr_map.get("degree", None)
+        degrees[nid] = None if deg is None else float(deg)
+    
+    coord_xs = _fill_none_with_median(coord_xs, "coord_x")
+    coord_ys = _fill_none_with_median(coord_ys, "coord_y")
+    degrees = _fill_none_with_median(degrees, "degree")
+
+    coord_xs = torch.tensor(coord_xs, dtype=torch.float)
+    coord_ys = torch.tensor(coord_ys, dtype=torch.float)
+    coord_xs = 2 * utils.norm_minmax(coord_xs) - 1
+    coord_ys = 2 * utils.norm_minmax(coord_ys) - 1
+
+    degrees = torch.tensor(degrees, dtype=torch.float)
+    degrees = degrees / (degrees.max() + 1e-8)
+
+    return torch.stack([coord_xs, coord_ys, degrees], dim=-1)
+
+
+def _load_pipe_attribute(inp_path, pipe_ids, pipe_to_idx):
+    pipe_attrs = utils.build_pipe_attribute(inp_path, pipe_ids)
+    P = len(pipe_ids)
+    
+    lengths, diameters = [None] * P, [None] * P
+    if set(pipe_attrs.keys()) != set(pipe_to_idx.keys()):
+        raise ValueError("pipe_attrs and pipe_to_idx should have the same keys")
+    for pipe, attr_map in pipe_attrs.items():
+        pid = pipe_to_idx[pipe]
+        length = attr_map.get("length", None)
+        diameter = attr_map.get("diameter", None)
+        lengths[pid] = None if length is None else float(length)
+        diameters[pid] = None if diameter is None else float(diameter)
+    
+    lengths = _fill_none_with_median(lengths, "length")
+    diameters = _fill_none_with_median(diameters, "diameter")
+
+    lengths = torch.tensor(lengths, dtype=torch.float)
+    lengths = utils.norm_zscore(torch.log1p(lengths))
+    diameters = torch.tensor(diameters, dtype=torch.float)
+    diameters = utils.norm_zscore(diameters)
+
+    return torch.stack([lengths, diameters], dim=-1)
 
 
 def _batchify_edge_index(edge_index_single: torch.Tensor, num_nodes: int, batch_size: int) -> torch.Tensor:
@@ -118,24 +190,19 @@ class LeakDetector(nn.Module):
     """
     residual: (B, L_det, S)
     tfeat:    (B, L_det, 9)
-    logits:   (B, num_pipes+1)
+    logits:   (B,) + (B, num_pipes)
     """
     def __init__(
         self,
         inp_path: str | Path,
-        sensor_node_ids: Sequence[str],
-        pipe_ids_in_order: Sequence[str],
-        sensor_hidden: int = 64,
-        node_hidden: int = 64,
-        gnn_layers: int = 6,
-        head_hidden: int = 256,
-        dropout: float = 0.1,
-        use_time: bool = True,
+        sensor_node_ids: Sequence[str], pipe_ids_in_order: Sequence[str],
+        sensor_hidden: int = 64, node_hidden: int = 64, gnn_layers: int = 6, head_hidden: int = 256, dropout: float = 0.1,
+        use_time: bool = True, use_node_static: bool = False, use_pipe_static: bool = False, use_jk: str = "none",
         include_links: Sequence[str] = ("PIPES", "PUMPS", "VALVES"),
     ) -> None:
         super().__init__()
 
-        self.graph: WDNGraph = build_wdn_graph_from_inp(
+        self.graph: WDNGraph = utils.build_wdn_graph_from_inp(
             inp_path=inp_path,
             sensor_node_ids=sensor_node_ids,
             pipe_ids_in_order=pipe_ids_in_order,
@@ -143,30 +210,57 @@ class LeakDetector(nn.Module):
             add_self_loops=False,
             make_undirected=True,
         )
-
         self.node_names = self.graph.node_names
         self.node_to_idx = self.graph.node_to_idx
-        
         self.pipe_ids = self.graph.pipe_ids
         self.pipe_to_idx = self.graph.pipe_to_idx
+
         self.pipe_ends = torch.tensor(self.graph.pipe_ends, dtype=torch.long)  # (P,2)
         self.edge_index_single = self.graph.edge_index  # (2,E)
 
         self.sensor_node_ids = list(sensor_node_ids)
         self.sensor_node_idx = torch.tensor([self.node_to_idx[n] for n in self.sensor_node_ids], dtype=torch.long)
 
+        # load static attributes
+        self.use_node_static = bool(use_node_static)
+        self.use_pipe_static = bool(use_pipe_static)
+
+        self.node_static_dim = 3  # coordinate_x, coordinate_y, degrees
+        if self.use_node_static:
+            node_static = _load_node_attribute(inp_path, self.node_names, self.node_to_idx, self.graph.link_endpoints)
+        else:
+            node_static = torch.zeros(len(self.node_names), self.node_static_dim, dtype=torch.float)
+        self.pipe_static_dim = 2  # length, diameter
+        if self.use_pipe_static:
+            pipe_static = _load_pipe_attribute(inp_path, self.pipe_ids, self.pipe_to_idx)
+        else:
+            pipe_static = torch.zeros(len(self.pipe_ids), self.pipe_static_dim, dtype=torch.float)
+        
+        self.register_buffer("node_static", node_static)  # (N, node_static_dim)
+        self.register_buffer("pipe_static", pipe_static)  # (P, pipe_static_dim)
+
         # layers and operations
         self.sensor_encoder = SharedSensorGRUEncoder(hidden_size=sensor_hidden, use_time=use_time)
         
-        self.sensor_to_node = nn.Linear(sensor_hidden + 1, node_hidden) # node init: (sensor_hidden + mask) -> node_hidden
+        self.dynamic_to_node = nn.Linear(sensor_hidden + 1, node_hidden)   # (sensor_hidden + mask) -> node_hidden
+        self.static_to_node = nn.Linear(self.node_static_dim, node_hidden) # (node_static) -> node_hidden
 
+        if use_jk not in ("none", "concat"):
+            raise ValueError(f"Unsupported jk mode: {use_jk}")
+        self.use_jk = use_jk
+        self.gnn_layers = int(gnn_layers)
         self.convs = nn.ModuleList(
             [GCNConv(node_hidden, node_hidden, add_self_loops=True, normalize=True) for _ in range(gnn_layers)]
         )
         self.dropout = nn.Dropout(dropout)
 
-        self.edge_head = EdgeHead(node_hidden, hidden_dim=head_hidden, dropout=dropout)
-        self.det_head = DetectionHead(node_hidden, hidden_dim=head_hidden, dropout=dropout)
+        if self.use_jk == "concat":
+            head_node_dim = node_hidden * self.gnn_layers
+        else:
+            head_node_dim = node_hidden
+        append_dim = self.pipe_static_dim if self.use_pipe_static else 0
+        self.edge_head = EdgeHead(head_node_dim, pipe_static_dim=append_dim, hidden_dim=head_hidden, dropout=dropout)
+        self.det_head = DetectionHead(head_node_dim, hidden_dim=head_hidden, dropout=dropout)
 
     def forward(self, residual: torch.Tensor, tfeat: Optional[torch.Tensor] = None) -> torch.Tensor:
         B, L, S = residual.shape
@@ -181,13 +275,17 @@ class LeakDetector(nn.Module):
         idx = self.sensor_node_idx.to(device)
         h0[:, idx, :] = h_s
 
-        # Add sensor mask, project to node_hidden
+        # project to node_hidden
         mask = torch.zeros(N, 1, device=device, dtype=residual.dtype)
         mask[idx, 0] = 1.0
-        mask = mask.unsqueeze(0).expand(B, -1, -1)  # (B,N,1)
+        mask = mask.unsqueeze(0).expand(B, -1, -1)  # (B, N, 1)
+        in_dyn = torch.cat([h0, mask], dim=-1)      # (B, N, sensor_hidden + 1)
+        h_dyn = self.dynamic_to_node(in_dyn)        # (B, N, node_hidden)
 
-        h = torch.cat([h0, mask], dim=-1)  # (B,N,d_s+1)
-        h = F.relu(self.sensor_to_node(h))  # (B,N,node_hidden)
+        in_sta = self.node_static.unsqueeze(0).expand(B, -1, -1)  # (B, N, node_static_dim)
+        h_sta = self.static_to_node(in_sta)                       # (B, N, node_hidden)
+
+        h = F.relu(h_dyn + h_sta)                                 # (B, N, node_hidden)
         h = self.dropout(h)
 
         # PyG expects (num_nodes_total, feat_dim) and a single edge_index (2, E_total)
@@ -196,24 +294,39 @@ class LeakDetector(nn.Module):
         edge_index_single = self.edge_index_single.to(device)
         edge_index = _batchify_edge_index(edge_index_single, num_nodes=N, batch_size=B)
         
+        xs = []
         for conv in self.convs:
-            x = conv(x, edge_index)
-            x = F.relu(x)
-            x = self.dropout(x)
+            x_new = conv(x, edge_index)
+            x_new = F.relu(x_new)
+            x_new = self.dropout(x_new)
 
-        # Back to (B,N,D)
-        h_nodes = x.view(B, N, -1)
+            # x = x + x_new  # residual connection
+            x = x_new
+            xs.append(x)
+        
+        # Jumping Knowledge
+        if self.use_jk == "concat":
+            x_out = torch.cat(xs, dim=-1)  # (B*N, gnn_layers * node_hidden)
+        else:
+            x_out = xs[-1]                 # (B*N, node_hidden)
+
+        # Back to (B, N, -1)
+        h_nodes = x_out.view(B, N, -1)
         # Pipe logits
         ends = self.pipe_ends.to(device)
         u = ends[:, 0]
         v = ends[:, 1]
         h_u = h_nodes[:, u, :]
         h_v = h_nodes[:, v, :]
-        pipe_logits = self.edge_head(h_u, h_v)  # (B,P)
+        if self.use_pipe_static:
+            pipe_static_bt = self.pipe_static.unsqueeze(0).expand(B, -1, -1)
+            pipe_logits = self.edge_head(h_u, h_v, pipe_static_bt)
+        else:
+            pipe_logits = self.edge_head(h_u, h_v)  # (B, P)
 
         # Detection logit with global pooling
         batch = torch.arange(B, device=device).repeat_interleave(N)  # (B*N,)
-        pooled = global_mean_pool(x, batch)  # (B,D)
+        pooled = global_mean_pool(x_out, batch)  # (B,D)
         det_logit = self.det_head(pooled)  # (B,)
 
         return {"pipe_logits": pipe_logits, "det_logit": det_logit}
