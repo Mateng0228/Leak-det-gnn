@@ -194,7 +194,8 @@ def main():
     ap.add_argument("--abrupt_per_pipe", type=int, default=1, help="每个管段生成多少个 abrupt 泄漏场景")
     ap.add_argument("--incipient_per_pipe", type=int, default=1, help="每个管段生成多少个 incipient 泄漏场景")
     # no-leak 占总场景比例
-    ap.add_argument("--no_leak_ratio", type=float, default=0.2, help="完全无泄漏场景占比（占总场景）" )
+    ap.add_argument("--no_leak_ratio", type=float, default=0.2, help="完全无泄漏场景占比（占总场景）")
+    ap.add_argument("--no_leak_max", type=int, default=1e9, help="完全无泄漏场景最大数目")
     # 泄漏相关的三段时长列表：growth / pre / post
     ap.add_argument(
         "--pre_list",
@@ -229,8 +230,9 @@ def main():
     # incipient ramp 控制
     ap.add_argument("--ramp_update_minutes", type=int, default=15, help="incipient ramp 更新频率（分钟）")
     ap.add_argument("--ramp_shape", type=str, default="quadratic", choices=["linear", "quadratic"])
-    # warmup
-    ap.add_argument("--warmup_days", type=int, default=0, help="覆盖 cfg.simulation.warmup_days" )
+    # start time and warmup
+    ap.add_argument("--fixed_start_datetime", type=str, default=None)
+    ap.add_argument("--warmup_days", type=int, default=0, help="覆盖 cfg.simulation.warmup_days")
 
     ap.add_argument("--overwrite", action="store_true", default=False)
     ap.add_argument("--continue_on_error", action="store_true", default=True)
@@ -275,6 +277,10 @@ def main():
     # start anchor：用 cfg.simulation.start_datetime 作为锚点，在两年内抖动
     anchor = pd.Timestamp(cfg.simulation.start_datetime)
     jitter_days = 365 * 2
+    if args.fixed_start_datetime is not None:
+        fixed_start = pd.Timestamp(args.fixed_start_datetime)
+    else:
+        fixed_start = None
     
     # ---- 5) 生成场景 ----
     scenarios: List[LeakScenario] = []
@@ -298,7 +304,10 @@ def main():
             pre = rng.choice(pre_list)
             post = rng.choice(post_list)
             tier, leak_d = sample_diameter_from_random_tier(tiers, rng)
-            start = random_scenario_start(anchor, jitter_days, int(cfg.simulation.timestep_min), rng)
+            if fixed_start is not None:
+                start = fixed_start
+            else:
+                start = random_scenario_start(anchor, jitter_days, int(cfg.simulation.timestep_min), rng)
             scen_id = sanitize_id(f"{sid:06d}_{pipe_id}_abrupt_r{rep+1}")
             scen = build_single_leak_scenario(
                 scenario_id=scen_id,
@@ -330,7 +339,10 @@ def main():
             growth = rng.choice(growth_list)
             post = rng.choice(post_list)
             tier, leak_d = sample_diameter_from_random_tier(tiers, rng)
-            start = random_scenario_start(anchor, jitter_days, int(cfg.simulation.timestep_min), rng)
+            if fixed_start is not None:
+                start = fixed_start
+            else:
+                start = random_scenario_start(anchor, jitter_days, int(cfg.simulation.timestep_min), rng)
             scen_id = sanitize_id(f"{sid:06d}_{pipe_id}_incipient_r{rep+1}")
             scen = build_single_leak_scenario(
                 scenario_id=scen_id,
@@ -358,6 +370,7 @@ def main():
     r = float(args.no_leak_ratio)
     r = min(max(r, 0.0), 0.95)
     n_no_leak = int(round((r / (1.0 - r)) * n_leak)) if r > 0 else 0
+    n_no_leak = min(n_no_leak, int(args.no_leak_max))
     # 无泄漏：时长也用 pre+growth+post 的组合随机挑
     for _ in range(n_no_leak):
         sid += 1
@@ -365,7 +378,10 @@ def main():
         growth = rng.choice(growth_list)
         post = rng.choice(post_list)
         duration = pre + growth + post
-        start = random_scenario_start(anchor, jitter_days, int(cfg.simulation.timestep_min), rng)
+        if fixed_start is not None:
+            start = fixed_start
+        else:
+            start = random_scenario_start(anchor, jitter_days, int(cfg.simulation.timestep_min), rng)
         scen_id = sanitize_id(f"{sid:06d}_no_leak")
         scen = build_no_leak_scenario(scenario_id=scen_id, scenario_start=start, duration=duration)
         scenarios.append(scen)
