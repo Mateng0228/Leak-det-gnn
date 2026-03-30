@@ -276,6 +276,9 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--weight_decay", type=float, default=1e-4)
     ap.add_argument("--grad_clip", type=float, default=1.0)
 
+    ap.add_argument("--loc_loss_weight", type=float, default=1.0, help="Weight on localization loss.")
+    ap.add_argument("--det_threshold", type=float, default=0.5, help="Leak decision threshold for evaluation.")
+
     ap.add_argument(
         "--loc_loss_mode",
         type=str,
@@ -283,9 +286,6 @@ def build_argparser() -> argparse.ArgumentParser:
         choices=["plain", "dist_weight"],
         help="Localization loss mode: plain CE or distance-weighted CE.",
     )
-    ap.add_argument("--loc_loss_weight", type=float, default=1.0, help="Weight on localization loss.")
-    ap.add_argument("--det_threshold", type=float, default=0.5, help="Leak decision threshold for evaluation.")
-
     ap.add_argument("--dist_weight_alpha", type=float, default=1.0, help="Tail-weight gain alpha.")
     ap.add_argument("--dist_weight_max", type=float, default=2.0, help="Upper cap of distance weighting.")
     ap.add_argument("--dist_weight_ref_m", type=float, default=300.0, help="Weighting starts when distance >= ref_m.")
@@ -295,6 +295,10 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--dt_use_node_static", action="store_true")
     ap.add_argument("--dt_use_pipe_static", action="store_true")
     ap.add_argument("--dt_use_jk", type=str, default="none", choices=["none", "concat"], help="Jumping Knowledge mode for detector.")
+    ap.add_argument("--dt_input_mode", type=str, default="residual", choices=["residual", "triple"], help="Detector sensor input mode.")
+    ap.add_argument("--dt_triple_channels", type=str, default="obs,pred,residual", help="Comma-separated channels used when dt_input_mode=triple. Choices: obs,pred,residual")
+    ap.add_argument("--dt_triple_channel_scales", type=str, default="1,1,1", help="Comma-separated scales aligned with dt_triple_channels")
+
     ap.add_argument("--dt_sensor_hidden", type=int, default=64)
     ap.add_argument("--dt_node_hidden", type=int, default=64)
     ap.add_argument("--dt_gnn_layers", type=int, default=6)
@@ -327,7 +331,7 @@ def build_data(args: argparse.Namespace, device: torch.device) -> Dict[str, Any]
         stdzr = SensorStandardizer(mean=np.asarray(std_mean, dtype=np.float32), std=np.asarray(std_std, dtype=np.float32))
 
     # Build temp dataset to get pipe_to_idx and scenario IDs
-    base_ds = AbruptLeakDetectorDataset(leak_root=args.leak_root, steps_per_epoch=1, seed=args.seed, standardizer=stdzr)
+    base_ds = AbruptLeakDetectorDataset(leak_root=args.leak_root, steps_per_epoch=1, seed=args.seed, standardizer=stdzr, cache_size=2048)
     if sensor_ids != base_ds.get_sensor_node_ids():
         raise ValueError("Sensor IDs do not match between the normal and abrupt datasets.")
     pipe_ids_in_order = base_ds.get_pipe_ids_in_order()
@@ -402,15 +406,16 @@ def build_data(args: argparse.Namespace, device: torch.device) -> Dict[str, Any]
 
 def build_training_objects(args, device, predictor, sensor_ids, pipe_ids_in_order) -> Dict[str, Any]:
     # Detector model
+    triple_channels = [x.strip() for x in str(args.dt_triple_channels).split(",") if x.strip()]
+    triple_channel_scales = [float(x.strip()) for x in str(args.dt_triple_channel_scales).split(",") if x.strip()]
     detector = LeakDetector(
         inp_path=args.inp_path,
         sensor_node_ids=sensor_ids, # CSV columns are node IDs
         pipe_ids_in_order=pipe_ids_in_order, # aligns with dataset label indices
         sensor_hidden=args.dt_sensor_hidden, node_hidden=args.dt_node_hidden, head_hidden=args.dt_head_hidden, dropout=args.dt_dropout,
         gnn_layers=args.dt_gnn_layers,
-        use_time=True,
-        use_node_static=args.dt_use_node_static, use_pipe_static=args.dt_use_pipe_static,
-        use_jk=args.dt_use_jk,
+        use_time=True, use_node_static=args.dt_use_node_static, use_pipe_static=args.dt_use_pipe_static, use_jk=args.dt_use_jk,
+        input_mode=args.dt_input_mode, triple_channels=triple_channels, triple_channel_scales=triple_channel_scales
     ).to(device)
 
     # optimizer and loss function
@@ -540,9 +545,14 @@ def main() -> None:
             # Build residual on-the-fly
             with torch.no_grad():
                 residual = build_residual_sequence_from_segment(predictor, noisy_seg, time_seg, l_pred=args.l_pred, l_det=args.l_det, device=device)
-            tfeat = time_seg[:, args.l_pred:, :]
+            obs = noisy_seg[:, args.l_pred:, :]   # (B, L_det, S)
+            pred = obs - residual                 # (B, L_det, S)
+            tfeat = time_seg[:, args.l_pred:, :]  # (B, L_det, 9)
 
-            out = detector(residual, tfeat)
+            if args.dt_input_mode == "triple":
+                out = detector(residual=residual, obs=obs, pred=pred, tfeat=tfeat)
+            else:
+                out = detector(residual=residual, tfeat=tfeat)
             pipe_logits = out["pipe_logits"]   # (B, P)
             det_logit = out["det_logit"]       # (B,)
 

@@ -307,8 +307,27 @@ class DetectorEvaluator:
                     self.pipe_sensor_bin = np.clip(self.pipe_sensor_bin, 0, len(bins) - 2).astype(np.int32)
 
 
-    def _forward_detector(self, residual: torch.Tensor, tfeat: torch.Tensor):
-        out = self.detector(residual, tfeat)
+    def _prepare_detector_inputs(self, noisy_seg: torch.Tensor, time_seg: torch.Tensor) -> Dict[str, torch.Tensor]:
+        residual = self.residual_builder(self.predictor, noisy_seg, time_seg, self.l_pred, self.l_det, self.device)
+        obs = noisy_seg[:, self.l_pred:, :]   # (B, L_det, S)
+        pred = obs - residual                 # (B, L_det, S)
+        tfeat = time_seg[:, self.l_pred:, :]  # (B, L_det, 9)
+
+        return {
+            "obs": obs,
+            "pred": pred,
+            "residual": residual,
+            "tfeat": tfeat,
+        }
+
+
+    def _forward_detector(self, *, residual, obs, pred, tfeat):
+        input_mode = getattr(self.detector, "input_mode", "residual")
+        if input_mode == "triple":
+            out = self.detector(residual=residual, obs=obs, pred=pred, tfeat=tfeat)
+        else:
+            out = self.detector(residual=residual, tfeat=tfeat)
+
         pipe_logits = out["pipe_logits"]
         det_logit = out["det_logit"]
 
@@ -378,9 +397,13 @@ class DetectorEvaluator:
             label = torch.as_tensor(batch["label"], device=self.device, dtype=torch.long)
             bucket_list = batch.get("bucket", None)
 
-            residual = self.residual_builder(self.predictor, noisy_seg, time_seg, self.l_pred, self.l_det, self.device)
-            tfeat = time_seg[:, self.l_pred:, :]
-            pipe_logits, det_logit = self._forward_detector(residual, tfeat)
+            det_inputs = self._prepare_detector_inputs(noisy_seg, time_seg)
+            pipe_logits, det_logit = self._forward_detector(
+                residual=det_inputs["residual"],
+                obs=det_inputs["obs"],
+                pred=det_inputs["pred"],
+                tfeat=det_inputs["tfeat"],
+            )
 
             B = label.numel()
             num_pipes = int(pipe_logits.size(-1))
@@ -656,9 +679,13 @@ class DetectorEvaluator:
             bucket_list = batch.get("bucket", None)
             scenario_id_list = batch.get("scenario_id", None)
         
-            residual = self.residual_builder(self.predictor, noisy_seg, time_seg, self.l_pred, self.l_det, self.device)
-            tfeat = time_seg[:, self.l_pred:, :]
-            pipe_logits, det_logit = self._forward_detector(residual, tfeat)
+            det_inputs = self._prepare_detector_inputs(noisy_seg, time_seg)
+            pipe_logits, det_logit = self._forward_detector(
+                residual=det_inputs["residual"],
+                tfeat=det_inputs["tfeat"],
+                obs=det_inputs["obs"],
+                pred=det_inputs["pred"],
+            )
         
             num_pipes = int(pipe_logits.size(-1))
             no_leak_class = num_pipes

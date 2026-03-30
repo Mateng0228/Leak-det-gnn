@@ -272,14 +272,7 @@ def build_pipe_attribute(inp_path: str | Path, pipe_names: Sequence[str], types:
     return result_map
 
 
-def build_residual_sequence_from_segment(
-    predictor: Any,
-    noisy_seg: Any,
-    time_seg: Any,
-    l_pred: int,
-    l_det: int,
-    device: Optional[Any] = None,
-) -> Any:
+def build_residual_sequence_from_segment(predictor, noisy_seg, time_seg, l_pred: int, l_det: int, device = None) -> Any:
     """Compute residual sequence for detector input from a (l_pred + l_det) segment."""
     
     # Ensure batch dim
