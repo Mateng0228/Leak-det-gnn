@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import time
 import json
-import math
 import random
 import re
 from pathlib import Path
@@ -46,8 +45,23 @@ def parse_duration(s: str) -> pd.Timedelta:
     return pd.Timedelta(s)
 
 
-def ceil_days(td: pd.Timedelta) -> int:
-    return int(math.ceil(td.total_seconds() / 86400.0))
+def align_duration_to_step(total: pd.Timedelta, step_min: int) -> pd.Timedelta:
+    """
+    将场景总时长向下对齐到仿真步长，并去掉末尾会被 end control 置零的那个采样点。
+    这样导出的 leak_flow_m3h.csv 不会再在末尾多出一小段 0 流量尾巴。
+    """
+    total = pd.Timedelta(total)
+    step = pd.Timedelta(minutes=int(step_min))
+    if step <= pd.Timedelta(0):
+        raise ValueError("step_min must be positive")
+    if total <= pd.Timedelta(0):
+        raise ValueError("total duration must be positive")
+
+    n_steps = int(total // step)
+    if n_steps <= 0:
+        return step
+    aligned_steps = max(1, n_steps - 1)
+    return aligned_steps * step
 
 
 def sanitize_id(s: str) -> str:
@@ -133,6 +147,7 @@ def build_single_leak_scenario(
     pipe_id: str,
     leak_type: str,
     leak_diameter_m: float,
+    step_min: int,
 ) -> LeakScenario:
     scenario_start = pd.Timestamp(scenario_start)
 
@@ -149,10 +164,7 @@ def build_single_leak_scenario(
     else:
         raise ValueError(f"unknown leak_type={leak_type}")
 
-    duration_days = ceil_days(total)
-    # 确保 leak_end 被覆盖
-    if leak_end > scenario_start + pd.Timedelta(days=duration_days):
-        duration_days = ceil_days(leak_end - scenario_start)
+    duration_td = align_duration_to_step(total, step_min)
 
     rec = LeakRecord(
         leak_id="1",
@@ -167,17 +179,17 @@ def build_single_leak_scenario(
     return LeakScenario(
         scenario_id=scenario_id,
         start_datetime=scenario_start,
-        duration_days=int(duration_days),
+        duration_seconds=int(duration_td.total_seconds()),
         leak_records=[rec],
     )
 
 
-def build_no_leak_scenario(*, scenario_id: str, scenario_start: pd.Timestamp, duration: pd.Timedelta) -> LeakScenario:
-    duration_days = max(1, ceil_days(duration))
+def build_no_leak_scenario(*, scenario_id: str, scenario_start: pd.Timestamp, duration: pd.Timedelta, step_min: int) -> LeakScenario:
+    duration_td = align_duration_to_step(duration, step_min)
     return LeakScenario(
         scenario_id=scenario_id,
         start_datetime=pd.Timestamp(scenario_start),
-        duration_days=int(duration_days),
+        duration_seconds=int(duration_td.total_seconds()),
         leak_records=[],
     )
 
@@ -318,6 +330,7 @@ def main():
                 pipe_id=pipe_id,
                 leak_type="abrupt",
                 leak_diameter_m=leak_d,
+                step_min=int(cfg.simulation.timestep_min),
             )
             scenarios.append(scen)
             meta_list.append({
@@ -353,6 +366,7 @@ def main():
                 pipe_id=pipe_id,
                 leak_type="incipient",
                 leak_diameter_m=leak_d,
+                step_min=int(cfg.simulation.timestep_min),
             )
             scenarios.append(scen)
             meta_list.append({
@@ -383,7 +397,7 @@ def main():
         else:
             start = random_scenario_start(anchor, jitter_days, int(cfg.simulation.timestep_min), rng)
         scen_id = sanitize_id(f"{sid:06d}_no_leak")
-        scen = build_no_leak_scenario(scenario_id=scen_id, scenario_start=start, duration=duration)
+        scen = build_no_leak_scenario(scenario_id=scen_id, scenario_start=start, duration=duration, tep_min=int(cfg.simulation.timestep_min))
         scenarios.append(scen)
         meta_list.append({
             "kind": "no_leak",

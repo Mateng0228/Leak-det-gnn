@@ -61,8 +61,9 @@ def one_hop_smooth(values: np.ndarray, G: nx.Graph, nodes: List[str], mix_weight
     return out
 
 
-def build_time_index(start_ts: pd.Timestamp, duration_days: int, step_min: int) -> pd.DatetimeIndex:
-    n_steps = (duration_days * 24 * 60 // step_min) + 1
+def build_time_index(start_ts: pd.Timestamp, duration_seconds: int, step_min: int) -> pd.DatetimeIndex:
+    step_seconds = int(step_min) * 60
+    n_steps = (int(duration_seconds) // step_seconds) + 1
     return pd.date_range(start=start_ts, periods=n_steps, freq=f"{step_min}min")
 
 
@@ -144,11 +145,21 @@ class LeakScenario:
     """一个泄漏场景（可包含多个管段同时泄漏）"""
     scenario_id: str
     start_datetime: pd.Timestamp
-    duration_days: int
+    duration_seconds: Optional[int] = None
+    duration_days: Optional[float] = None  # 向后兼容旧接口
     leak_records: List[LeakRecord] = field(default_factory=list)
 
     def __post_init__(self):
         self.start_datetime = pd.Timestamp(self.start_datetime)
+        if self.duration_seconds is None:
+            if self.duration_days is None:
+                raise ValueError("Either duration_seconds or duration_days must be provided.")
+            self.duration_seconds = int(round(float(self.duration_days) * 24 * 60 * 60))
+        self.duration_seconds = int(self.duration_seconds)
+        if self.duration_seconds <= 0:
+            raise ValueError("duration_seconds must be positive")
+        if self.duration_days is None:
+            self.duration_days = float(self.duration_seconds) / 86400.0
 
 
 # -------------------- 主执行器：LeakSimExecutor --------------------
@@ -423,12 +434,12 @@ class LeakSimExecutor:
             self._apply_structure_noise(wn)
 
         # ---- 3) 设置时间步与求解器 ----
-        dur_days = int(scenario.duration_days) # from scenario
+        dur_seconds = int(scenario.duration_seconds) # from scenario
         start_dt = pd.Timestamp(scenario.start_datetime) # from scenario
         step_min = int(cfg.simulation.timestep_min)
         warmup_days = int(cfg.simulation.warmup_days)
 
-        total_seconds = dur_days * 24 * 60 * 60
+        total_seconds = int(dur_seconds)
         step_seconds = step_min * 60
         wn.options.time.duration = int(total_seconds)
         wn.options.time.report_timestep = int(step_seconds)
@@ -449,7 +460,7 @@ class LeakSimExecutor:
             wn.options.hydraulic.unbalanced_value = cfg.simulation.solver.unbalanced.trials
         
         # ---- 4) 需求/模式噪声 ----
-        time_index_all = build_time_index(start_dt, duration_days=dur_days, step_min=step_min)
+        time_index_all = build_time_index(start_dt, duration_seconds=dur_seconds, step_min=step_min)
         self._apply_pattern_and_demand_noise(wn, time_index=time_index_all, step_min=step_min)
 
         # ---- 5) 注入泄漏（pipe -> split -> junction -> add_leak + ramp controls） ----
@@ -468,7 +479,7 @@ class LeakSimExecutor:
         # ---- 7) 生成时间轴 + 去 warmup ----
         warmup_steps = warmup_days * 24 * 60 // step_min
         if warmup_steps >= len(time_index_all):
-            raise ValueError("warmup_steps >= total steps; reduce warmup_days or increase duration_days.")
+            raise ValueError("warmup_steps >= total steps; reduce warmup_days or increase scenario duration.")
         time_index = time_index_all[warmup_steps:]
 
         # ---- 8) 取 pressure 结果（节点）----
@@ -531,7 +542,8 @@ class LeakSimExecutor:
             },
             "simulation": {
                 "start_datetime": str(start_dt),
-                "duration_days": dur_days,
+                "duration_seconds": dur_seconds,
+                "duration_days": float(scenario.duration_days),
                 "warmup_days": warmup_days,
                 "timestep_min": step_min,
                 "n_time_steps_after_warmup": int(len(time_index)),

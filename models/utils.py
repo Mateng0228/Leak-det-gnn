@@ -245,29 +245,31 @@ def build_node_attribute(
     return result_map
 
 
-def build_pipe_attribute(inp_path: str | Path, pipe_names: Sequence[str], types: Sequence[str] = ("length","diameter")) -> Dict[str, Dict[str, Any]]:
+def build_pipe_attribute(inp_path: str | Path, pipe_names: Sequence[str], types: Sequence[str] = ("length","diameter","roughness")) -> Dict[str, Dict[str, Any]]:
     types = {t.lower() for t in types}
-    valid_types = {"length","diameter"}
+    valid_types = {"length","diameter","roughness"}
     unknown = types - valid_types
     if unknown:
         raise ValueError(f"Unknown pipe attr types: {sorted(unknown)}")
 
     result_map = {pipe: {t: None for t in types} for pipe in pipe_names}
-    if "length" in types or "diameter" in types:
+    if "length" in types or "diameter" in types or "roughness" in types:
         flag_len = "length" in types
         flag_dia = "diameter" in types
+        flag_rou = "roughness" in types
 
         target_lines = extract_inp_sections(inp_path, ["PIPES"]).get("PIPES")
         if not target_lines:
             raise ValueError("inp file must contain PIPES section to get the length or diameter attribute")
         for line in target_lines:
             tokens = line.split()
-            if len(tokens) >= 5:
-                pipe_name, _, _, length, diameter = tokens[:5]
+            if len(tokens) >= 6:
+                pipe_name, _, _, length, diameter, roughness = tokens[:6]
                 if pipe_name in result_map:
                     val_map = result_map[pipe_name]
                     if flag_len: val_map["length"] = float(length)
                     if flag_dia: val_map["diameter"] = float(diameter)
+                    if flag_rou: val_map["roughness"] = float(roughness)
     
     return result_map
 

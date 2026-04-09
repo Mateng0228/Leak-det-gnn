@@ -24,10 +24,11 @@
 
 # python -u data_gen/test_oracle_generation.py \
 #   --config configs/sim_LTA.yaml \
-#   --output_root data/simulate/L-TOWN-A/leakage/oracle_v1 \
+#   --output_root data/simulate/L-TOWN-A/leakage/oracle_v2 \
 #   --seed 102 \
-#   --pipe_sample_ratio 1.0 --abrupt_per_pipe 3 \
-#   --tier_mode balanced
+#   --pipe_sample_ratio 1 --abrupt_per_pipe 48 \
+#   --pre_list 6h --post_list 24h \
+#   --tier_mode balanced --num_workers 16
 
 # python -u models/train_predictor.py \
 #   --normal_root data/simulate/L-TOWN-A/normal/dataset_v1 \
@@ -80,26 +81,181 @@
 # python -u experiments/test_ambiguity.py \
 #   --data_root data/simulate/L-TOWN-A/leakage/pair_p395_p42 \
 #   --group_mode unmatched \
-#   --num_groups 200 --train_groups 10 --val_groups 50 --test_groups 100 \
-#   --use_all_available_if_insufficient \
-#   --flow_stat mean_active --flow_reduce mean \
-#   --train_flow_min 24 --val_follow_train --test_flow_min 24 \
-#   --offset_strategy random --samples_per_group 100 \
+#   --num_groups 200 --train_groups 36 --val_groups 50 --test_groups 100 \
+#   --offset_strategy random --samples_per_group 50 \
 #   --feature_mode point --seed 101
 
-
-# python -u -m models.test_localize \
-# 	--data_root data/simulate/L-TOWN-A/leakage/oracle_v1 \
-# 	--predictor_ckpt results/L-TOWN-A/predictor_best.ckpt \
-# 	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
-# 	--residual_sources predictor oracle \
-# 	--epochs 10 --steps_per_epoch 100000 \
-# 	--seed 102
-
 # python -u -m models.test_classify \
-# 	--data_root data/simulate/L-TOWN-A/leakage/oracle_v1 \
+# 	--data_root data/simulate/L-TOWN-A/leakage/oracle_v2 \
 # 	--predictor_ckpt results/L-TOWN-A/predictor_best.ckpt \
-#   --pipe_a p395 --pipe_b p46 \
-#   --residual_source predictor --oracle_sensor_source noisy \
-#   --feature_mode point \
-#   --n_offsets 100 --seed 122 --C 1
+#   --pipe_a p395 --pipe_b p42 \
+#   --residual_source predictor --oracle_sensor_source gt \
+#   --train_scenes_per_pipe 36 \
+#   --n_offsets 10 --C 100 --seed 101
+
+echo ==============================baseline==============================
+python -u -m models.test_localize \
+	--data_root data/simulate/L-TOWN-A/leakage/oracle_v2 \
+	--predictor_ckpt results/L-TOWN-A/predictor_best.ckpt \
+	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+	--residual_sources oracle \
+  --train_scene_count 36 --val_scene_count 6 --test_scene_count 6 \
+  --epochs 10 --train_scenes_per_pipe 24 --train_samples_per_scene 30 \
+  --eval_stride 16 --test_stride 8 \
+  --rank_loss_warmup 1 --grad_clip_warmup 1 --grad_clip_max_norm 5.0 \
+  --quiet  --dt_version v2 --seed 101
+python -u -m models.test_localize \
+	--data_root data/simulate/L-TOWN-A/leakage/oracle_v2 \
+	--predictor_ckpt results/L-TOWN-A/predictor_best.ckpt \
+	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+	--residual_sources oracle \
+  --train_scene_count 36 --val_scene_count 6 --test_scene_count 6 \
+  --epochs 10 --train_scenes_per_pipe 24 --train_samples_per_scene 30 \
+  --eval_stride 16 --test_stride 8 \
+  --rank_loss_warmup 1 --grad_clip_warmup 1 --grad_clip_max_norm 5.0 \
+  --quiet  --dt_version v2 --seed 101
+
+echo ==============================rank_weight:0==============================
+python -u -m models.test_localize \
+	--data_root data/simulate/L-TOWN-A/leakage/oracle_v2 \
+	--predictor_ckpt results/L-TOWN-A/predictor_best.ckpt \
+	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+	--residual_sources oracle \
+  --train_scene_count 36 --val_scene_count 6 --test_scene_count 6 \
+  --epochs 10 --train_scenes_per_pipe 24 --train_samples_per_scene 30 \
+  --eval_stride 16 --test_stride 8 \
+  --rank_loss_warmup 1 --grad_clip_warmup 1 --grad_clip_max_norm 5.0 \
+  --rank_loss_weight 0.0 \
+  --quiet  --dt_version v2 --seed 101
+python -u -m models.test_localize \
+	--data_root data/simulate/L-TOWN-A/leakage/oracle_v2 \
+	--predictor_ckpt results/L-TOWN-A/predictor_best.ckpt \
+	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+	--residual_sources oracle \
+  --train_scene_count 36 --val_scene_count 6 --test_scene_count 6 \
+  --epochs 10 --train_scenes_per_pipe 24 --train_samples_per_scene 30 \
+  --eval_stride 16 --test_stride 8 \
+  --rank_loss_warmup 1 --grad_clip_warmup 1 --grad_clip_max_norm 5.0 \
+  --rank_loss_weight 0.0 \
+  --quiet  --dt_version v2 --seed 101
+
+echo ==============================rank_weight:0.1==============================
+python -u -m models.test_localize \
+	--data_root data/simulate/L-TOWN-A/leakage/oracle_v2 \
+	--predictor_ckpt results/L-TOWN-A/predictor_best.ckpt \
+	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+	--residual_sources oracle \
+  --train_scene_count 36 --val_scene_count 6 --test_scene_count 6 \
+  --epochs 10 --train_scenes_per_pipe 24 --train_samples_per_scene 30 \
+  --eval_stride 16 --test_stride 8 \
+  --rank_loss_warmup 1 --grad_clip_warmup 1 --grad_clip_max_norm 5.0 \
+  --rank_loss_weight 0.1 \
+  --quiet  --dt_version v2 --seed 101
+python -u -m models.test_localize \
+	--data_root data/simulate/L-TOWN-A/leakage/oracle_v2 \
+	--predictor_ckpt results/L-TOWN-A/predictor_best.ckpt \
+	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+	--residual_sources oracle \
+  --train_scene_count 36 --val_scene_count 6 --test_scene_count 6 \
+  --epochs 10 --train_scenes_per_pipe 24 --train_samples_per_scene 30 \
+  --eval_stride 16 --test_stride 8 \
+  --rank_loss_warmup 1 --grad_clip_warmup 1 --grad_clip_max_norm 5.0 \
+  --rank_loss_weight 0.1 \
+  --quiet  --dt_version v2 --seed 101
+
+echo ==============================rank_weight:0.4==============================
+python -u -m models.test_localize \
+	--data_root data/simulate/L-TOWN-A/leakage/oracle_v2 \
+	--predictor_ckpt results/L-TOWN-A/predictor_best.ckpt \
+	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+	--residual_sources oracle \
+  --train_scene_count 36 --val_scene_count 6 --test_scene_count 6 \
+  --epochs 10 --train_scenes_per_pipe 24 --train_samples_per_scene 30 \
+  --eval_stride 16 --test_stride 8 \
+  --rank_loss_warmup 1 --grad_clip_warmup 1 --grad_clip_max_norm 5.0 \
+  --rank_loss_weight 0.4 \
+  --quiet  --dt_version v2 --seed 101
+python -u -m models.test_localize \
+	--data_root data/simulate/L-TOWN-A/leakage/oracle_v2 \
+	--predictor_ckpt results/L-TOWN-A/predictor_best.ckpt \
+	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+	--residual_sources oracle \
+  --train_scene_count 36 --val_scene_count 6 --test_scene_count 6 \
+  --epochs 10 --train_scenes_per_pipe 24 --train_samples_per_scene 30 \
+  --eval_stride 16 --test_stride 8 \
+  --rank_loss_warmup 1 --grad_clip_warmup 1 --grad_clip_max_norm 5.0 \
+  --rank_loss_weight 0.4 \
+  --quiet  --dt_version v2 --seed 101
+
+echo ==============================rank_margin:0.3==============================
+python -u -m models.test_localize \
+	--data_root data/simulate/L-TOWN-A/leakage/oracle_v2 \
+	--predictor_ckpt results/L-TOWN-A/predictor_best.ckpt \
+	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+	--residual_sources oracle \
+  --train_scene_count 36 --val_scene_count 6 --test_scene_count 6 \
+  --epochs 10 --train_scenes_per_pipe 24 --train_samples_per_scene 30 \
+  --eval_stride 16 --test_stride 8 \
+  --rank_loss_warmup 1 --grad_clip_warmup 1 --grad_clip_max_norm 5.0 \
+  --rank_loss_margin 0.3 \
+  --quiet  --dt_version v2 --seed 101
+python -u -m models.test_localize \
+	--data_root data/simulate/L-TOWN-A/leakage/oracle_v2 \
+	--predictor_ckpt results/L-TOWN-A/predictor_best.ckpt \
+	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+	--residual_sources oracle \
+  --train_scene_count 36 --val_scene_count 6 --test_scene_count 6 \
+  --epochs 10 --train_scenes_per_pipe 24 --train_samples_per_scene 30 \
+  --eval_stride 16 --test_stride 8 \
+  --rank_loss_warmup 1 --grad_clip_warmup 1 --grad_clip_max_norm 5.0 \
+  --rank_loss_margin 0.3 \
+  --quiet  --dt_version v2 --seed 101
+
+echo ==============================rank_margin:0.7==============================
+python -u -m models.test_localize \
+	--data_root data/simulate/L-TOWN-A/leakage/oracle_v2 \
+	--predictor_ckpt results/L-TOWN-A/predictor_best.ckpt \
+	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+	--residual_sources oracle \
+  --train_scene_count 36 --val_scene_count 6 --test_scene_count 6 \
+  --epochs 10 --train_scenes_per_pipe 24 --train_samples_per_scene 30 \
+  --eval_stride 16 --test_stride 8 \
+  --rank_loss_warmup 1 --grad_clip_warmup 1 --grad_clip_max_norm 5.0 \
+  --rank_loss_margin 0.7 \
+  --quiet  --dt_version v2 --seed 101
+python -u -m models.test_localize \
+	--data_root data/simulate/L-TOWN-A/leakage/oracle_v2 \
+	--predictor_ckpt results/L-TOWN-A/predictor_best.ckpt \
+	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+	--residual_sources oracle \
+  --train_scene_count 36 --val_scene_count 6 --test_scene_count 6 \
+  --epochs 10 --train_scenes_per_pipe 24 --train_samples_per_scene 30 \
+  --eval_stride 16 --test_stride 8 \
+  --rank_loss_warmup 1 --grad_clip_warmup 1 --grad_clip_max_norm 5.0 \
+  --rank_loss_margin 0.7 \
+  --quiet  --dt_version v2 --seed 101
+
+echo ==============================topk:10==============================
+python -u -m models.test_localize \
+	--data_root data/simulate/L-TOWN-A/leakage/oracle_v2 \
+	--predictor_ckpt results/L-TOWN-A/predictor_best.ckpt \
+	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+	--residual_sources oracle \
+  --train_scene_count 36 --val_scene_count 6 --test_scene_count 6 \
+  --epochs 10 --train_scenes_per_pipe 24 --train_samples_per_scene 30 \
+  --eval_stride 16 --test_stride 8 \
+  --rank_loss_warmup 1 --grad_clip_warmup 1 --grad_clip_max_norm 5.0 \
+  --rank_loss_topk 10 \
+  --quiet  --dt_version v2 --seed 101
+python -u -m models.test_localize \
+	--data_root data/simulate/L-TOWN-A/leakage/oracle_v2 \
+	--predictor_ckpt results/L-TOWN-A/predictor_best.ckpt \
+	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+	--residual_sources oracle \
+  --train_scene_count 36 --val_scene_count 6 --test_scene_count 6 \
+  --epochs 10 --train_scenes_per_pipe 24 --train_samples_per_scene 30 \
+  --eval_stride 16 --test_stride 8 \
+  --rank_loss_warmup 1 --grad_clip_warmup 1 --grad_clip_max_norm 5.0 \
+  --rank_loss_topk 10 \
+  --quiet  --dt_version v2 --seed 101
+

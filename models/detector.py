@@ -170,7 +170,7 @@ def _load_node_attribute(inp_path, node_names, node_to_idx, link_endpoints):
 
 
 def _load_pipe_attribute(inp_path, pipe_ids, pipe_to_idx):
-    pipe_attrs = utils.build_pipe_attribute(inp_path, pipe_ids)
+    pipe_attrs = utils.build_pipe_attribute(inp_path, pipe_ids, types=("length", "diameter"))
     P = len(pipe_ids)
     
     lengths, diameters = [None] * P, [None] * P
