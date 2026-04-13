@@ -25,8 +25,8 @@ import torch.nn as nn
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from models.predictor import NormalPredictorGRU, NormalPredictorTCN
-from models.detector import LeakDetector
-from eval.metrics import EventResult, compute_event_metrics
+from src.models.detector_v1 import LeakDetector
+from src.eval.event_metrics import EventResult, compute_event_metrics
 
 
 # ----------------------------

@@ -13,8 +13,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.nn import GCNConv, global_mean_pool
-from . import utils
-from .utils import WDNGraph
+from .. import utils
+from ..utils import WDNGraph
 
 _VALID_TRIPLE_CHANNELS = ("obs", "pred", "residual")
 

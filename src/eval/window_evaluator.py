@@ -14,7 +14,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from .utils import now, parse_epanet_inp, build_residual_sequence_from_segment
+from ..utils import now, parse_epanet_inp, build_residual_sequence_from_segment
 
 def _parse_pipes_with_length(inp_path: str | Path) -> Dict[str, Tuple[str, str, float]]:
     """Parse [PIPES] as: pipe_id -> (node1, node2, length_m)."""

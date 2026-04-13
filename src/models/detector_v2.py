@@ -15,8 +15,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.nn import TransformerConv
-from . import utils
-from .utils import WDNGraph
+from .. import utils
+from ..utils import WDNGraph
 
 _VALID_TRIPLE_CHANNELS = ("obs", "pred", "residual")
 
@@ -349,7 +349,7 @@ class LeakDetectorV2(nn.Module):
         include_links: Sequence[str] = ("PIPES", "PUMPS", "VALVES"),
         sensor_hidden: int = 128,
         pipe_hidden: int = 128,
-        head_hidden: int = 256,
+        head_hidden: int = 384,
         dropout: float = 0.1,
         input_mode: str = "residual",
         triple_channels: Sequence[str] = ("obs", "pred", "residual"),
@@ -357,7 +357,7 @@ class LeakDetectorV2(nn.Module):
         num_heads: int = 4,
         pe_dim: int = 16,
         anchor_k: int = 6,
-        refine_layers: int = 1,
+        refine_layers: int = 2,
     ) -> None:
         super().__init__()
         if input_mode not in ("residual", "triple"):

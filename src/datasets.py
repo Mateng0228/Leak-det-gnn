@@ -1,9 +1,3 @@
-"""
-WDN datasets for:
-1) Normal predictor (denoising + 1-step forecasting) trained only on no-leak data.
-2) Leak detector trained on abrupt single-pipe leak scenarios + no-leak scenarios,
-   using 4-bucket time sampling (early/late/pre-leak/no-leak) and softmax multi-class labels.
-"""
 from __future__ import annotations
 import json
 import math

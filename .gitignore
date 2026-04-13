@@ -8,10 +8,10 @@ data/**
 !data/raw/**/*.inp
 
 results/
-experiments/
 
 *.png
 *.log
 
 hello_world.py
 test*.py
+!tests/test*.py
