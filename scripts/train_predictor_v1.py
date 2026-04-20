@@ -10,6 +10,7 @@ Outputs:
 - last.ckpt
 """
 from __future__ import annotations
+import os, sys
 import argparse
 import json
 import math
@@ -23,9 +24,10 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 
-from datasets import NormalPredictorDataset, compute_sensor_stats_from_normal
-from predictor import NormalPredictorTCN, NormalPredictorGRU
-from utils import now
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from src.datasets import NormalPredictorDataset, compute_sensor_stats_from_normal
+from src.models.predictor import NormalPredictorTCN, NormalPredictorGRU
+from src.utils import now
 
 
 def set_seed(seed: int) -> None:

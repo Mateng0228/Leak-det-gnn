@@ -554,96 +554,144 @@ class LeakDetectorV2(nn.Module):
         return {"pipe_logits": pipe_logits, "det_logit": det_logit}
 
 
-class TopKHardMarginLoss(nn.Module):
-    """
-    Ranking auxiliary loss for pipe-level localization.
-    For each sample, compare the ground-truth pipe score against the top-k highest-scoring wrong pipes:
-        mean_j relu(margin - s_gt + s_neg_j)
-    """
-    def __init__(self, margin: float = 0.5, topk: int = 5, reduction: str = "mean") -> None:
-        super().__init__()
-        if topk <= 0:
-            raise ValueError("topk must be >= 1")
-        if reduction not in ("mean", "sum", "none"):
-            raise ValueError(f"Unsupported reduction: {reduction}")
-        self.margin = float(margin)
-        self.topk = int(topk)
-        self.reduction = reduction
-
-    def forward(self, pipe_logits: torch.Tensor, pipe_target: torch.Tensor, ignore_index: int = -100) -> torch.Tensor:
-        if pipe_logits.ndim != 2:
-            raise ValueError(f"pipe_logits must be (B, P), got shape={tuple(pipe_logits.shape)}")
-        if pipe_target.ndim != 1:
-            raise ValueError(f"pipe_target must be (B,), got shape={tuple(pipe_target.shape)}")
-        if pipe_logits.size(0) != pipe_target.size(0):
-            raise ValueError("Batch size mismatch between pipe_logits and pipe_target")
-
-        B, P = pipe_logits.shape
-        valid = (pipe_target != ignore_index)
-        if valid.sum() == 0:
-            return pipe_logits.new_zeros(())
-
-        logits = pipe_logits[valid]                        # (Bv, P)
-        target = pipe_target[valid].long()                 # (Bv,)
-        gt = logits.gather(1, target[:, None]).squeeze(1)  # (Bv,)
-
-        neg = logits.clone()
-        neg.scatter_(1, target[:, None], float("-inf"))
-        k = min(self.topk, max(P - 1, 1))
-        neg_topk = torch.topk(neg, k=k, dim=1).values  # (Bv, k)
-        loss_mat = F.relu(self.margin - gt[:, None] + neg_topk)
-
-        if self.reduction == "none":
-            return loss_mat.mean(dim=1)
-        if self.reduction == "sum":
-            return loss_mat.sum()
-        return loss_mat.mean()
-
-
 class LeakDetectorLoss(nn.Module):
     """
-    Compact training loss for detector_v1.
+    Multi-leak training loss for LeakDetectorV2.
 
     Total loss:
         det_weight * BCE(det_logit, det_target)
-      + cls_weight * CE(pipe_logits, pipe_target)
-      + rank_weight * TopKHardMarginLoss(pipe_logits, pipe_target)
-
-    Notes:
-    - pipe_target should be the ground-truth pipe index, shape (B,)
-    - det_target is optional; if omitted, only localization losses are used
-    - rank loss is only applied on valid pipe targets (ignore_index filtered)
+      + cls_weight * pipe_loss(pipe_logits, pipe_target_multi)
+    where pipe_loss can be one of:
+      - weighted multilabel BCE
+      - weighted focal BCE
+      - weighted asymmetric loss (ASL-style)
     """
     def __init__(
         self,
         det_weight: float = 1.0,
         cls_weight: float = 1.0,
-        rank_weight: float = 0.2,
-        margin: float = 0.5,
-        topk: int = 5,
-        pipe_ignore_index: int = -100,
-        label_smoothing: float = 0.0,
+        pipe_pos_weight: float = 8.0,
+        pipe_neg_weight: float = 1.0,
+        pipe_ignore_index: int = -1,
+        pipe_loss_type: str = "bce",
+        focal_gamma: float = 2.0,
+        asl_gamma_pos: float = 0.0,
+        asl_gamma_neg: float = 4.0,
+        asl_clip: float = 0.05,
     ) -> None:
         super().__init__()
         self.det_weight = float(det_weight)
         self.cls_weight = float(cls_weight)
-        self.rank_weight = float(rank_weight)
+        self.pipe_pos_weight = float(pipe_pos_weight)
+        self.pipe_neg_weight = float(pipe_neg_weight)
         self.pipe_ignore_index = int(pipe_ignore_index)
-        self.label_smoothing = float(label_smoothing)
-        self.rank_loss = TopKHardMarginLoss(margin=margin, topk=topk, reduction="mean")
+        self.pipe_loss_type = str(pipe_loss_type).lower().strip()
+        if self.pipe_loss_type not in ("bce", "focal", "asymmetric"):
+            raise ValueError(f"Unsupported pipe_loss_type={pipe_loss_type}")
+        self.focal_gamma = float(focal_gamma)
+        self.asl_gamma_pos = float(asl_gamma_pos)
+        self.asl_gamma_neg = float(asl_gamma_neg)
+        self.asl_clip = float(asl_clip)
 
-    def forward(
-        self,
-        outputs: Dict[str, torch.Tensor],
-        pipe_target: torch.Tensor,
-        det_target: Optional[torch.Tensor] = None,
-    ) -> Dict[str, torch.Tensor]:
+    def _to_multilabel_target(self, pipe_logits: torch.Tensor, pipe_target: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Returns:
+            target: (B, P) float in {0,1}
+            valid_mask: (B,) bool, whether the sample has a valid pipe supervision
+        """
+        B, P = pipe_logits.shape
+        if pipe_target.ndim == 1:
+            if pipe_target.size(0) != B:
+                raise ValueError("Batch size mismatch between pipe_logits and pipe_target")
+            valid = (pipe_target != self.pipe_ignore_index)
+            target = pipe_logits.new_zeros((B, P))
+            if valid.any():
+                idx = pipe_target[valid].long()
+                if (idx < 0).any() or (idx >= P).any():
+                    raise ValueError("pipe_target index out of range for pipe_logits")
+                target[valid, idx] = 1.0
+            return target, valid
+
+        if pipe_target.ndim == 2:
+            if pipe_target.shape != pipe_logits.shape:
+                raise ValueError(
+                    f"For multi-leak mode pipe_target must have shape {tuple(pipe_logits.shape)}, "
+                    f"got {tuple(pipe_target.shape)}"
+                )
+            target = pipe_target.float()
+            valid = (target.sum(dim=1) > 0)
+            return target, valid
+
+        raise ValueError(
+            f"pipe_target must be either (B,) single-index or (B,P) multi-hot, got shape={tuple(pipe_target.shape)}"
+        )
+
+    def _weighted_multilabel_bce(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+        weights = torch.where(
+            target > 0.5,
+            logits.new_full((), self.pipe_pos_weight),
+            logits.new_full((), self.pipe_neg_weight),
+        )
+        return (bce * weights).mean()
+
+    def _weighted_focal_bce(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+        prob = torch.sigmoid(logits)
+        p_t = prob * target + (1.0 - prob) * (1.0 - target)
+        focal = (1.0 - p_t).clamp(min=0.0).pow(self.focal_gamma)
+        weights = torch.where(
+            target > 0.5,
+            logits.new_full((), self.pipe_pos_weight),
+            logits.new_full((), self.pipe_neg_weight),
+        )
+        return (bce * focal * weights).mean()
+
+    def _weighted_asymmetric_loss(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        prob = torch.sigmoid(logits)
+        xs_pos = prob
+        xs_neg = 1.0 - prob
+        if self.asl_clip is not None and self.asl_clip > 0:
+            xs_neg = (xs_neg + self.asl_clip).clamp(max=1.0)
+
+        eps = 1e-8
+        loss_pos = target * torch.log(xs_pos.clamp(min=eps))
+        loss_neg = (1.0 - target) * torch.log(xs_neg.clamp(min=eps))
+
+        if self.asl_gamma_pos > 0 or self.asl_gamma_neg > 0:
+            pt_pos = xs_pos * target
+            pt_neg = xs_neg * (1.0 - target)
+            one_sided_gamma = self.asl_gamma_pos * target + self.asl_gamma_neg * (1.0 - target)
+            one_sided_w = torch.pow(1.0 - pt_pos - pt_neg, one_sided_gamma)
+            loss_pos = loss_pos * one_sided_w
+            loss_neg = loss_neg * one_sided_w
+
+        weights = torch.where(
+            target > 0.5,
+            logits.new_full((), self.pipe_pos_weight),
+            logits.new_full((), self.pipe_neg_weight),
+        )
+        loss = -(loss_pos + loss_neg)
+        return (loss * weights).mean()
+
+    def _pipe_loss(self, pipe_logits: torch.Tensor, pipe_target: torch.Tensor, valid_mask: torch.Tensor) -> torch.Tensor:
+        if valid_mask.sum() == 0:
+            return pipe_logits.new_zeros(())
+        logits = pipe_logits[valid_mask]
+        target = pipe_target[valid_mask]
+        if self.pipe_loss_type == "bce":
+            return self._weighted_multilabel_bce(logits, target)
+        if self.pipe_loss_type == "focal":
+            return self._weighted_focal_bce(logits, target)
+        return self._weighted_asymmetric_loss(logits, target)
+
+    def forward(self, outputs: Dict[str, torch.Tensor], pipe_target: torch.Tensor, det_target: Optional[torch.Tensor] = None) -> Dict[str, torch.Tensor]:
         pipe_logits = outputs["pipe_logits"]
         det_logit = outputs.get("det_logit", None)
 
-        loss_cls = F.cross_entropy(pipe_logits, pipe_target.long(), ignore_index=self.pipe_ignore_index, label_smoothing=self.label_smoothing)
-        loss_rank = self.rank_loss(pipe_logits, pipe_target, ignore_index=self.pipe_ignore_index)
-        total = self.cls_weight * loss_cls + self.rank_weight * loss_rank
+        pipe_target_ml, valid_mask = self._to_multilabel_target(pipe_logits, pipe_target)
+        loss_cls = self._pipe_loss(pipe_logits, pipe_target_ml, valid_mask)
+        total = self.cls_weight * loss_cls
 
         if det_target is not None:
             if det_logit is None:
@@ -657,5 +705,5 @@ class LeakDetectorLoss(nn.Module):
             "loss": total,
             "loss_det": loss_det,
             "loss_cls": loss_cls,
-            "loss_rank": loss_rank,
+            "loss_rank": pipe_logits.new_zeros(()),
         }

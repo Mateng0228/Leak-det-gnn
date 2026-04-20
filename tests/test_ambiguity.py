@@ -1,3 +1,11 @@
+'''
+python -u experiments/test_ambiguity.py \
+  --data_root data/simulate/L-TOWN-A/leakage/pair_p395_p42 \
+  --group_mode unmatched \
+  --num_groups 200 --train_groups 36 --val_groups 50 --test_groups 100 \
+  --offset_strategy random --samples_per_group 50 \
+  --feature_mode point --seed 101
+'''
 from __future__ import annotations
 import argparse
 import json

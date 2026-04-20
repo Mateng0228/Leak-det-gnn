@@ -1,456 +1,106 @@
-"""
-批量生成单泄漏的短时间轴泄漏场景。
- - 每个场景的前段时间无泄漏，后段时间有泄漏。
- - 特别的，我们把泄漏分为 abrupt 型与 incipient 型：abrupt 型泄漏流量瞬间达到稳态最大值，incipient 型泄漏流量则经历一段时间爬升后达到稳态值
- - 目前模型仅处理单管段的 abrupt 型泄漏。
-
-默认输出目录结构：
-<output_root>/
-  manifest.jsonl
-  <scenario_id>/
-    sensors.csv # 传感器准确仿真值
-    sensors_gt.csv # 传感器加噪仿真值（加噪是为了模仿真实采集情形）
-    leak_flow_m3h.csv # 泄漏管段的流量
-    meta.json # 配置元数据
-"""
-
 from __future__ import annotations
 import argparse
-import time
 import json
+import os
 import random
-import re
+import shutil
+import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
-import wntr
 
 from config_io import SimConfig
-from leak_simulator import LeakSimExecutor, LeakScenario, LeakRecord
+from leak_generation import (
+    parse_duration,
+    sanitize_id,
+    find_next_sid,
+    load_all_pipe_ids,
+    pick_pipes,
+    random_scenario_start,
+    parse_tiers,
+    build_single_leak_scenario,
+    build_no_leak_scenario,
+)
+from leak_simulator import LeakSimExecutor, LeakScenario
 
 
-# -------------------------- utils--------------------------
-
-def parse_duration(s: str) -> pd.Timedelta:
-    s = str(s).strip().lower()
-    if s.endswith("h"):
-        return pd.Timedelta(hours=float(s[:-1]))
-    if s.endswith("d"):
-        return pd.Timedelta(days=float(s[:-1]))
-    if s.endswith("m") and s[:-1].replace(".", "", 1).isdigit():
-        return pd.Timedelta(minutes=float(s[:-1]))
-    if s.endswith("min"):
-        return pd.Timedelta(minutes=float(s[:-3]))
-    return pd.Timedelta(s)
+def build_balanced_tier_sequence(num_groups: int, num_tiers: int, rng: np.random.Generator) -> List[int]:
+    if num_tiers <= 0:
+        raise ValueError("num_tiers must be positive")
+    seq = [i % num_tiers for i in range(num_groups)]
+    rng.shuffle(seq)
+    return seq
 
 
-def align_duration_to_step(total: pd.Timedelta, step_min: int) -> pd.Timedelta:
-    """
-    将场景总时长向下对齐到仿真步长，并去掉末尾会被 end control 置零的那个采样点。
-    这样导出的 leak_flow_m3h.csv 不会再在末尾多出一小段 0 流量尾巴。
-    """
-    total = pd.Timedelta(total)
-    step = pd.Timedelta(minutes=int(step_min))
-    if step <= pd.Timedelta(0):
-        raise ValueError("step_min must be positive")
-    if total <= pd.Timedelta(0):
-        raise ValueError("total duration must be positive")
-
-    n_steps = int(total // step)
-    if n_steps <= 0:
-        return step
-    aligned_steps = max(1, n_steps - 1)
-    return aligned_steps * step
+def sample_diameter_from_tier(tiers: Sequence[Tuple[float, float]], tier_idx: int, rng: np.random.Generator) -> float:
+    lo, hi = tiers[int(tier_idx)]
+    return float(rng.uniform(lo, hi))
 
 
-def sanitize_id(s: str) -> str:
-    s = str(s).strip()
-    s = re.sub(r"[^a-zA-Z0-9_\-\.]+", "_", s)
-    s = re.sub(r"_+", "_", s)
-    return s.strip("_")
+def ensure_removed(path: Path) -> None:
+    if path.exists():
+        if path.is_dir():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
 
-SID_PREFIX_RE = re.compile(r"^(?P<sid>\d{6})_")
 
-def find_next_sid(out_root: Path, manifest_path: Optional[Path] = None) -> int:
-    """
-    Find the maximum 6-digit scenario id prefix in an existing dataset folder,
-    It scans both existing scenario directories and (optionally) manifest.jsonl.
-    """
-    max_sid = 0
-    if out_root.exists():
-        for child in out_root.iterdir():
-            if child.is_dir():
-                m = SID_PREFIX_RE.match(child.name)
-                if m:
-                    max_sid = max(max_sid, int(m.group("sid")))
-    if manifest_path is not None and manifest_path.exists():
+def append_manifest_line(manifest_path: Path, obj: Dict) -> None:
+    with open(manifest_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+def _load_worker_cfg(config_path: str, output_root: Optional[str], warmup_days: int) -> SimConfig:
+    cfg = SimConfig.from_yaml(config_path)
+    try:
+        cfg.simulation.warmup_days = int(warmup_days)
+    except Exception:
+        pass
+    if output_root is not None:
         try:
-            with open(manifest_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    m = re.search(r'"scenario_id"\s*:\s*"(\d{6})_', line)
-                    if m:
-                        max_sid = max(max_sid, int(m.group(1)))
+            cfg.paths.output_dir = str(output_root)
         except Exception:
             pass
-    return int(max_sid)
+    return cfg
 
 
-def load_all_pipe_ids(inp_path: str) -> List[str]:
-    wn = wntr.network.WaterNetworkModel(inp_path)
-    return list(wn.pipe_name_list)
-
-
-def pick_pipes(pipe_ids: List[str], ratio: float, max_pipes: Optional[int], rng: np.random.Generator) -> List[str]:
-    ratio = float(ratio)
-    ratio = min(max(ratio, 0.0), 1.0)
-    if ratio <= 0 or not pipe_ids:
-        return []
-    n = max(1, int(round(len(pipe_ids) * ratio)))
-    if max_pipes is not None:
-        n = min(n, int(max_pipes))
-    idx = rng.choice(len(pipe_ids), size=n, replace=False)
-    return [pipe_ids[i] for i in idx]
-
-
-def random_scenario_start(anchor: pd.Timestamp, jitter_days: int, step_min: int, rng: np.random.Generator) -> pd.Timestamp:
-    d = int(rng.integers(0, max(1, jitter_days + 1)))
-    steps_per_day = int(24 * 60 // step_min)
-    k = int(rng.integers(0, max(1, steps_per_day)))
-    return pd.Timestamp(anchor) + pd.Timedelta(days=d, minutes=k * step_min)
-
-
-def parse_tiers(tiers_str: List[str]) -> List[Tuple[float, float]]:
-    tiers: List[Tuple[float, float]] = []
-    for t in tiers_str:
-        lo, hi = t.split(",")
-        tiers.append((float(lo), float(hi)))
-    return tiers
-
-
-def sample_diameter_from_random_tier(tiers: List[Tuple[float, float]], rng: np.random.Generator) -> Tuple[int, float]:
-    tier_idx = int(rng.integers(0, len(tiers)))
-    lo, hi = tiers[tier_idx]
-    d = float(rng.uniform(lo, hi))
-    return tier_idx, d
-
-
-# -------------------------- scenario builders --------------------------
-
-def build_single_leak_scenario(
+def _run_scenario_in_worker(
     *,
-    scenario_id: str,
-    scenario_start: pd.Timestamp,
-    pre: pd.Timedelta,
-    growth: pd.Timedelta,
-    post: pd.Timedelta,
-    pipe_id: str,
-    leak_type: str,
-    leak_diameter_m: float,
-    step_min: int,
-) -> LeakScenario:
-    scenario_start = pd.Timestamp(scenario_start)
-
-    if leak_type == "abrupt":
-        leak_start = scenario_start + pre
-        leak_peak = None
-        leak_end = leak_start + post
-        total = pre + post
-    elif leak_type == "incipient":
-        leak_start = scenario_start + pre
-        leak_peak = leak_start + growth
-        leak_end = leak_peak + post
-        total = pre + growth + post
-    else:
-        raise ValueError(f"unknown leak_type={leak_type}")
-
-    duration_td = align_duration_to_step(total, step_min)
-
-    rec = LeakRecord(
-        leak_id="1",
-        pipe_id=pipe_id,
-        leak_type=leak_type,
-        start_datetime=leak_start,
-        peak_datetime=leak_peak,
-        end_datetime=leak_end,
-        leak_diameter_m=float(leak_diameter_m),
-        discharge_coeff=None,
-    )
-    return LeakScenario(
-        scenario_id=scenario_id,
-        start_datetime=scenario_start,
-        duration_seconds=int(duration_td.total_seconds()),
-        leak_records=[rec],
-    )
-
-
-def build_no_leak_scenario(*, scenario_id: str, scenario_start: pd.Timestamp, duration: pd.Timedelta, step_min: int) -> LeakScenario:
-    duration_td = align_duration_to_step(duration, step_min)
-    return LeakScenario(
-        scenario_id=scenario_id,
-        start_datetime=pd.Timestamp(scenario_start),
-        duration_seconds=int(duration_td.total_seconds()),
-        leak_records=[],
-    )
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--config", type=str, default="sim_LTA.yaml", help="仿真配置文件")
-    ap.add_argument("--output_root", type=str, default=None, help="数据集输出目录，覆盖配置文件中的output_dir" )
-    ap.add_argument("--seed", type=int, default=42, help="随机种子" )
-    # 管段采样
-    ap.add_argument("--pipe_sample_ratio", type=float, default=1.0, help="采样多少比例的管段参与泄漏，例如0.5代表随机为一半数目的管段分别生成泄漏场景")
-    ap.add_argument("--max_pipes", type=int, default=None, help="最多选多少个管段（用于快速测试）" )
-    # 管段生成多少个leak场景
-    ap.add_argument("--abrupt_per_pipe", type=int, default=1, help="每个管段生成多少个 abrupt 泄漏场景")
-    ap.add_argument("--incipient_per_pipe", type=int, default=1, help="每个管段生成多少个 incipient 泄漏场景")
-    # no-leak 占总场景比例
-    ap.add_argument("--no_leak_ratio", type=float, default=0.2, help="完全无泄漏场景占比（占总场景）")
-    ap.add_argument("--no_leak_max", type=int, default=1e9, help="完全无泄漏场景最大数目")
-    # 泄漏相关的三段时长列表：growth / pre / post
-    ap.add_argument(
-        "--pre_list",
-        type=str,
-        nargs="+",
-        default=["6h","12h","24h"],
-        help="重要：用于指定泄漏前时长列表（对于我们目前要的abrupt型泄漏，总仿真时长 = pre + post）",
-    )
-    ap.add_argument(
-        "--growth_list",
-        type=str,
-        nargs="+",
-        default=["12h", "1d", "2d", "3d"],
-        help="incipient growth 时长列表，仅在incipient型泄漏有意义",
-    )
-    ap.add_argument(
-        "--post_list",
-        type=str,
-        nargs="+",
-        default=["24h","36h","48h","60h"],
-        help="重要：用于指定泄漏后时长列表（对于我们目前要的abrupt型泄漏，总仿真时长 = pre + post）",
-    )
-
-    # 泄漏强度三档（孔口直径 m）
-    ap.add_argument(
-        "--tiers",
-        type=str,
-        nargs="+",
-        default=["0.008,0.012", "0.012,0.017", "0.017,0.023"],
-        help="三档泄漏直径范围（m），格式 'lo,hi'"
-    )
-    # incipient ramp 控制
-    ap.add_argument("--ramp_update_minutes", type=int, default=15, help="incipient ramp 更新频率（分钟）")
-    ap.add_argument("--ramp_shape", type=str, default="quadratic", choices=["linear", "quadratic"])
-    # start time and warmup
-    ap.add_argument("--fixed_start_datetime", type=str, default=None)
-    ap.add_argument("--warmup_days", type=int, default=0, help="覆盖 cfg.simulation.warmup_days")
-
-    ap.add_argument("--overwrite", action="store_true", default=False)
-    ap.add_argument("--continue_on_error", action="store_true", default=True)
-
-    args = ap.parse_args()
-    rng = np.random.default_rng(int(args.seed))
-
-    # ---- 1) 读 config ----
-    cfg = SimConfig.from_yaml(args.config)
+    cfg: SimConfig,
+    scen: LeakScenario,
+    group_seed: int,
+    ramp_update_minutes: int,
+    ramp_shape: str,
+) -> Dict[str, str]:
+    np.random.seed(group_seed)
+    random.seed(group_seed)
     try:
-        cfg.simulation.warmup_days = int(args.warmup_days)
+        cfg.meta.random_seed = int(group_seed)
     except Exception:
-        print("[WARN] cfg.simulation.warmup_days is not settable; please set warmup_days=0 in yaml." )
-
-    if args.output_root is not None:
-        try:
-            cfg.paths.output_dir = str(args.output_root)
-        except Exception:
-            print("[WARN] cfg.paths.output_dir is not settable; please set output_dir in yaml or pass a mutable SimConfig." )
-
-    out_root = Path(cfg.paths.output_dir)
-    out_root.mkdir(parents=True, exist_ok=True)
-    manifest_path = out_root / "manifest.jsonl"
-
-    # ---- 2) pipe 列表并采样 ----
-    pipe_ids_all = load_all_pipe_ids(cfg.paths.inp_path)
-    pipe_ids = pick_pipes(pipe_ids_all, args.pipe_sample_ratio, args.max_pipes, rng)
-    if not pipe_ids:
-        raise RuntimeError("No pipes selected. Check pipe_sample_ratio / max_pipes." )
-
-    # ---- 3) 三档强度 ----
-    tiers: List[Tuple[float, float]] = []
-    for t in args.tiers:
-        lo, hi = t.split(",")
-        tiers.append((float(lo), float(hi)))
-
-    # ---- 4) 时长列表 ----
-    growth_list = [parse_duration(x) for x in args.growth_list]
-    pre_list = [parse_duration(x) for x in (args.pre_list or args.growth_list)]
-    post_list = [parse_duration(x) for x in (args.post_list or args.growth_list)]
-
-    # start anchor：用 cfg.simulation.start_datetime 作为锚点，在两年内抖动
-    anchor = pd.Timestamp(cfg.simulation.start_datetime)
-    jitter_days = 365 * 2
-    if args.fixed_start_datetime is not None:
-        fixed_start = pd.Timestamp(args.fixed_start_datetime)
-    else:
-        fixed_start = None
-    
-    # ---- 5) 生成场景 ----
-    scenarios: List[LeakScenario] = []
-    meta_list: List[Dict] = []
-
-    # 设置sid以支持追加
-    if args.overwrite:
-        sid = 0
-    else:
-        sid = find_next_sid(out_root, manifest_path)
-        if sid > 0:
-            print(f"[INFO] append mode: found existing max sid={sid:06d}; new scenarios will start from {(sid+1):06d}")
-
-    # 每个管段：生成多份 abrupt / incipient 场景（seen-pipe）
-    abrupt_k = max(0, int(args.abrupt_per_pipe))
-    incipient_k = max(0, int(args.incipient_per_pipe))
-    for pipe_id in pipe_ids:
-        # abrupt replicates
-        for rep in range(abrupt_k):
-            sid += 1
-            pre = rng.choice(pre_list)
-            post = rng.choice(post_list)
-            tier, leak_d = sample_diameter_from_random_tier(tiers, rng)
-            if fixed_start is not None:
-                start = fixed_start
-            else:
-                start = random_scenario_start(anchor, jitter_days, int(cfg.simulation.timestep_min), rng)
-            scen_id = sanitize_id(f"{sid:06d}_{pipe_id}_abrupt_r{rep+1}")
-            scen = build_single_leak_scenario(
-                scenario_id=scen_id,
-                scenario_start=start,
-                pre=pre,
-                growth=pd.Timedelta(0),
-                post=post,
-                pipe_id=pipe_id,
-                leak_type="abrupt",
-                leak_diameter_m=leak_d,
-                step_min=int(cfg.simulation.timestep_min),
-            )
-            scenarios.append(scen)
-            meta_list.append({
-                "kind": "leak",
-                "pipe_id": pipe_id,
-                "leak_type": "abrupt",
-                "replicate": int(rep + 1),
-                "pre": str(pre),
-                "growth": "0s",
-                "post": str(post),
-                "tier": tier,
-                "leak_diameter_m": leak_d,
-            })
-
-        # incipient replicates
-        for rep in range(incipient_k):
-            sid += 1
-            pre = rng.choice(pre_list)
-            growth = rng.choice(growth_list)
-            post = rng.choice(post_list)
-            tier, leak_d = sample_diameter_from_random_tier(tiers, rng)
-            if fixed_start is not None:
-                start = fixed_start
-            else:
-                start = random_scenario_start(anchor, jitter_days, int(cfg.simulation.timestep_min), rng)
-            scen_id = sanitize_id(f"{sid:06d}_{pipe_id}_incipient_r{rep+1}")
-            scen = build_single_leak_scenario(
-                scenario_id=scen_id,
-                scenario_start=start,
-                pre=pre,
-                growth=growth,
-                post=post,
-                pipe_id=pipe_id,
-                leak_type="incipient",
-                leak_diameter_m=leak_d,
-                step_min=int(cfg.simulation.timestep_min),
-            )
-            scenarios.append(scen)
-            meta_list.append({
-                "kind": "leak",
-                "pipe_id": pipe_id,
-                "leak_type": "incipient",
-                "replicate": int(rep + 1),
-                "pre": str(pre),
-                "growth": str(growth),
-                "post": str(post),
-                "tier": tier,
-                "leak_diameter_m": leak_d,
-            })
-    n_leak = len(scenarios)
-    r = float(args.no_leak_ratio)
-    r = min(max(r, 0.0), 0.95)
-    n_no_leak = int(round((r / (1.0 - r)) * n_leak)) if r > 0 else 0
-    n_no_leak = min(n_no_leak, int(args.no_leak_max))
-    # 无泄漏：时长也用 pre+growth+post 的组合随机挑
-    for _ in range(n_no_leak):
-        sid += 1
-        pre = rng.choice(pre_list)
-        growth = rng.choice(growth_list)
-        post = rng.choice(post_list)
-        duration = pre + growth + post
-        if fixed_start is not None:
-            start = fixed_start
-        else:
-            start = random_scenario_start(anchor, jitter_days, int(cfg.simulation.timestep_min), rng)
-        scen_id = sanitize_id(f"{sid:06d}_no_leak")
-        scen = build_no_leak_scenario(scenario_id=scen_id, scenario_start=start, duration=duration, tep_min=int(cfg.simulation.timestep_min))
-        scenarios.append(scen)
-        meta_list.append({
-            "kind": "no_leak",
-            "pipe_id": None,
-            "leak_type": None,
-            "pre": str(pre),
-            "growth": str(growth),
-            "post": str(post),
-            "tier": None,
-            "leak_diameter_m": None,
-            "duration": str(duration),
-        })
-
-    # 进度提示
-    n_total = len(scenarios)
-    print(f"[INFO] scenarios: leak={n_leak}  no_leak={n_no_leak}  total={n_total}")
-    print(f"[INFO] output_root={out_root}")
-    print(f"[INFO] manifest={manifest_path}")
-
+        pass
     ex = LeakSimExecutor(cfg)
+    return ex.run_scenario(scen, ramp_update_minutes=int(ramp_update_minutes), ramp_shape=str(ramp_shape))
 
-    if args.overwrite and manifest_path.exists():
-        manifest_path.unlink()
 
-    t0 = time.time()
-    ok = failed = skipped = 0
-    with open(manifest_path, "a", encoding="utf-8") as mf:
-        for i, (scen, meta) in enumerate(zip(scenarios, meta_list), start=1):
-            scen_dir = out_root / scen.scenario_id
-            if scen_dir.exists() and not args.overwrite:
-                skipped += 1
-                print(f"[INFO] Warning: scenario_id {scen.scenario_id} alraedy exists in {str(scen_dir)}, skipped.")
-                continue
-
-            m = SID_PREFIX_RE.match(scen.scenario_id)
-            sid_num = int(m.group("sid")) if m else i
-            scenario_seed = int(args.seed) * 1_000_000 + sid_num
-            np.random.seed(scenario_seed)
-            random.seed(scenario_seed)
-
-            try:
-                try:
-                    cfg.meta.random_seed = scenario_seed
-                except Exception:
-                    pass
-
-                res = ex.run_scenario(
-                    scen,
-                    ramp_update_minutes=int(args.ramp_update_minutes),
-                    ramp_shape=str(args.ramp_shape),
-                )
-
-                mf.write(json.dumps({
+def run_one_group(task: Dict) -> Dict:
+    cfg = _load_worker_cfg(config_path=task["config_path"], output_root=task.get("output_root"), warmup_days=int(task["warmup_days"]))
+    ok_entries: List[Dict] = []
+    failed_entries: List[Dict] = []
+    for job in task["jobs"]:
+        scen = job["scenario"]
+        meta = job["meta"]
+        try:
+            res = _run_scenario_in_worker(
+                cfg=cfg,
+                scen=scen,
+                group_seed=int(task["group_seed"]),
+                ramp_update_minutes=int(task["ramp_update_minutes"]),
+                ramp_shape=str(task["ramp_shape"]),
+            )
+            ok_entries.append(
+                {
                     "scenario_id": scen.scenario_id,
                     "status": "ok",
                     "scenario_dir": res.get("scenario_dir"),
@@ -458,28 +108,280 @@ def main():
                     "sensors_gt_csv": res.get("sensors_gt_path"),
                     "leak_flow_m3h_csv": res.get("leak_path"),
                     "meta_json": res.get("meta_path"),
-                    "scenario_seed": scenario_seed,
+                    "scenario_seed": int(task["group_seed"]),
                     **meta,
-                }, ensure_ascii=False) + "\n")
-                mf.flush()
-                ok += 1
+                }
+            )
+        except Exception as e:
+            failed_entries.append(
+                {
+                    "group_id": int(task["group_id"]),
+                    "scenario_id": scen.scenario_id,
+                    "error": repr(e),
+                }
+            )
+            if not bool(task["continue_on_error"]):
+                raise
 
-                if i % 20 == 0 or i == 1:
+    return {
+        "group_id": int(task["group_id"]),
+        "ok_entries": ok_entries,
+        "failed_entries": failed_entries,
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description=("Generate oracle-paired abrupt leak dataset. Each group contains exactly 1 leak scenario and 1 matched oracle baseline."))
+    ap.add_argument("--config", type=str, help="simulation config yaml")
+    ap.add_argument("--output_root", type=str, help="output dir, overrides cfg.paths.output_dir")
+    ap.add_argument("--seed", type=int, default=42, help="base seed")
+
+    # pipe sampling
+    ap.add_argument("--pipe_sample_ratio", type=float, default=1.0, help="ratio of pipes used")
+    ap.add_argument("--abrupt_per_pipe", type=int, default=1, help="number of abrupt matched groups per pipe")
+    ap.add_argument("--max_pipes", type=int, default=None, help="maximum number of sampled pipes")
+
+    # time configuration
+    ap.add_argument("--pre_list", type=str, nargs="+", default=["6h"], help="candidate pre-leak durations")
+    ap.add_argument("--post_list", type=str, nargs="+", default=["24h"], help="candidate post-leak durations")
+
+    # leak diameter tiers
+    ap.add_argument("--tiers", type=str, nargs="+", default=["0.008,0.012", "0.012,0.017", "0.017,0.023"], help="leak diameter tiers in meters, format 'lo,hi'")
+    ap.add_argument("--tier_mode", type=str, default="balanced", choices=["balanced", "random", "fixed"], help="how to choose leak tier across groups")
+    ap.add_argument("--fixed_tier_idx", type=int, default=0, help="used only when --tier_mode=fixed")
+
+    # simulation time anchor / warmup
+    ap.add_argument("--fixed_start_datetime", type=str, default=None, help="optional fixed scenario start")
+    ap.add_argument("--jitter_days", type=int, default=365 * 2, help="start jitter days when fixed_start_datetime is not set")
+    ap.add_argument("--warmup_days", type=int, default=0, help="override cfg.simulation.warmup_days")
+
+    # leak execution options
+    ap.add_argument("--ramp_update_minutes", type=int, default=15)
+    ap.add_argument("--ramp_shape", type=str, default="quadratic", choices=["linear", "quadratic"])
+
+    # parallelism
+    ap.add_argument("--num_workers", type=int, default=max(1, min(8, os.cpu_count() or 1)), help="number of worker processes")
+
+    # io behavior
+    ap.add_argument("--overwrite", action="store_true", default=False)
+    ap.add_argument("--continue_on_error", action="store_true", default=True)
+
+    args = ap.parse_args()
+    rng = np.random.default_rng(int(args.seed))
+
+    cfg = SimConfig.from_yaml(args.config)
+    try:
+        cfg.simulation.warmup_days = int(args.warmup_days)
+    except Exception:
+        print("[WARN] cfg.simulation.warmup_days is not settable; please set it in yaml if needed.")
+
+    if args.output_root is not None:
+        try:
+            cfg.paths.output_dir = str(args.output_root)
+        except Exception:
+            print("[WARN] cfg.paths.output_dir is not settable; please set output_dir in yaml.")
+
+    out_root = Path(cfg.paths.output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_root / "manifest.jsonl"
+
+    pipe_ids_all = load_all_pipe_ids(cfg.paths.inp_path)
+    pipe_ids = pick_pipes(pipe_ids_all, args.pipe_sample_ratio, args.max_pipes, rng)
+    if not pipe_ids:
+        raise RuntimeError("No pipes selected. Check pipe_sample_ratio / max_pipes.")
+
+    pre_list = [parse_duration(x) for x in args.pre_list]
+    post_list = [parse_duration(x) for x in args.post_list]
+    tiers = parse_tiers(args.tiers)
+    if not tiers:
+        raise ValueError("No tiers parsed from --tiers")
+
+    num_groups = len(pipe_ids) * int(args.abrupt_per_pipe)
+    if args.tier_mode == "balanced":
+        tier_seq = build_balanced_tier_sequence(num_groups, len(tiers), rng)
+    elif args.tier_mode == "random":
+        tier_seq = [int(rng.integers(0, len(tiers))) for _ in range(num_groups)]
+    else:
+        if not (0 <= int(args.fixed_tier_idx) < len(tiers)):
+            raise ValueError(f"fixed_tier_idx must be in [0, {len(tiers)-1}]")
+        tier_seq = [int(args.fixed_tier_idx)] * num_groups
+
+    anchor = pd.Timestamp(cfg.simulation.start_datetime)
+    fixed_start = pd.Timestamp(args.fixed_start_datetime) if args.fixed_start_datetime is not None else None
+    step_min = int(cfg.simulation.timestep_min)
+
+    if args.overwrite:
+        sid = 0
+        if manifest_path.exists():
+            manifest_path.unlink()
+    else:
+        sid = find_next_sid(out_root, manifest_path)
+        if sid > 0:
+            print(f"[INFO] append mode: found existing max sid={sid:06d}; new scenarios start from {(sid+1):06d}")
+
+    print(f"[INFO] selected pipes = {len(pipe_ids)} / {len(pipe_ids_all)}")
+    print(f"[INFO] abrupt_per_pipe = {int(args.abrupt_per_pipe)}")
+    print(f"[INFO] total matched groups = {num_groups}")
+    print(f"[INFO] output_root = {out_root}")
+    print(f"[INFO] manifest = {manifest_path}")
+    print(f"[INFO] num_workers = {max(1, int(args.num_workers))}")
+
+    tasks: List[Dict] = []
+    skipped = 0
+    group_idx = 0
+
+    for pipe_id in pipe_ids:
+        for rep in range(1, int(args.abrupt_per_pipe) + 1):
+            group_idx += 1
+            group_id = group_idx
+            group_seed = int(args.seed) * 1_000_000 + group_id
+
+            tier_idx = int(tier_seq[group_idx - 1])
+            leak_d = sample_diameter_from_tier(tiers, tier_idx, rng)
+
+            pre = rng.choice(pre_list)
+            post = rng.choice(post_list)
+            duration = pre + post
+            if fixed_start is not None:
+                start = fixed_start
+            else:
+                start = random_scenario_start(anchor, int(args.jitter_days), step_min, rng)
+
+            sid += 1
+            sid_base = sid
+            sid += 1
+            sid_leak = sid
+            base_id = sanitize_id(f"{sid_base:06d}_g{group_id:04d}_{pipe_id}_baseline")
+            leak_id = sanitize_id(f"{sid_leak:06d}_g{group_id:04d}_{pipe_id}_abrupt")
+
+            scen_base = build_no_leak_scenario(
+                scenario_id=base_id,
+                scenario_start=start,
+                duration=duration,
+                step_min=step_min,
+            )
+            scen_leak = build_single_leak_scenario(
+                scenario_id=leak_id,
+                scenario_start=start,
+                pre=pre,
+                growth=pd.Timedelta(0),
+                post=post,
+                pipe_id=pipe_id,
+                leak_type="abrupt",
+                leak_diameter_m=leak_d,
+                step_min=step_min,
+            )
+
+            jobs: List[Dict] = []
+            for scen, meta in [
+                (
+                    scen_base,
+                    {
+                        "kind": "baseline",
+                        "group_id": group_id,
+                        "group_seed": group_seed,
+                        "paired_scenario_id": leak_id,
+                        "pipe_id": pipe_id,
+                        "leak_type": None,
+                        "pre": str(pre),
+                        "growth": "0s",
+                        "post": str(post),
+                        "duration": str(duration),
+                        "tier": tier_idx,
+                        "leak_diameter_m": None,
+                        "replicate_idx": rep,
+                    },
+                ),
+                (
+                    scen_leak,
+                    {
+                        "kind": "leak",
+                        "group_id": group_id,
+                        "group_seed": group_seed,
+                        "paired_scenario_id": base_id,
+                        "pipe_id": pipe_id,
+                        "leak_type": "abrupt",
+                        "pre": str(pre),
+                        "growth": "0s",
+                        "post": str(post),
+                        "duration": str(duration),
+                        "tier": tier_idx,
+                        "leak_diameter_m": leak_d,
+                        "replicate_idx": rep,
+                    },
+                ),
+            ]:
+                scen_dir = out_root / scen.scenario_id
+                if scen_dir.exists() and not args.overwrite:
+                    skipped += 1
+                    print(f"[INFO] scenario_id {scen.scenario_id} already exists, skipped.")
+                    continue
+                if scen_dir.exists() and args.overwrite:
+                    ensure_removed(scen_dir)
+                jobs.append({"scenario": scen, "meta": meta})
+
+            if jobs:
+                tasks.append(
+                    {
+                        "group_id": group_id,
+                        "group_seed": group_seed,
+                        "config_path": str(args.config),
+                        "output_root": str(args.output_root) if args.output_root is not None else None,
+                        "warmup_days": int(args.warmup_days),
+                        "ramp_update_minutes": int(args.ramp_update_minutes),
+                        "ramp_shape": str(args.ramp_shape),
+                        "continue_on_error": bool(args.continue_on_error),
+                        "jobs": jobs,
+                    }
+                )
+
+    ok = 0
+    failed = 0
+    t0 = time.time()
+    n_task_groups = len(tasks)
+
+    def handle_group_result(group_result: Dict) -> None:
+        nonlocal ok, failed
+        for entry in group_result["ok_entries"]:
+            append_manifest_line(manifest_path, entry)
+            ok += 1
+        for entry in group_result["failed_entries"]:
+            failed += 1
+            print(f"[ERROR] group={entry['group_id']} scenario={entry['scenario_id']} failed: {entry['error']}")
+
+    if max(1, int(args.num_workers)) == 1:
+        for done_groups, task in enumerate(tasks, start=1):
+            group_result = run_one_group(task)
+            handle_group_result(group_result)
+            if done_groups == 1 or done_groups % 10 == 0 or done_groups == n_task_groups:
+                elapsed = time.time() - t0
+                rate = elapsed / max(1, done_groups)
+                remain = rate * max(0, n_task_groups - done_groups)
+                print(f"[PROGRESS] groups={done_groups}/{n_task_groups} ok={ok} failed={failed} skipped={skipped} | avg={rate:.2f}s/group ETA={remain/60:.1f}min")
+    else:
+        with ProcessPoolExecutor(max_workers=max(1, int(args.num_workers))) as pool:
+            futures = {pool.submit(run_one_group, task): task for task in tasks}
+            done_groups = 0
+            for fut in as_completed(futures):
+                done_groups += 1
+                try:
+                    group_result = fut.result()
+                except Exception as e:
+                    task = futures[fut]
+                    print(f"[ERROR] group={task['group_id']} failed with unhandled error: {repr(e)}")
+                    failed += len(task["jobs"])
+                    if not args.continue_on_error:
+                        raise
+                else:
+                    handle_group_result(group_result)
+                if done_groups == 1 or done_groups % 10 == 0 or done_groups == n_task_groups:
                     elapsed = time.time() - t0
-                    rate = elapsed / max(1, i)
-                    remain = rate * (len(scenarios) - i)
-                    print(f"[PROGRESS] {i}/{len(scenarios)}  ok={ok}  skipped={skipped}  failed={failed} | avg={rate:.2f}s/scen  ETA={remain/60:.1f}min")
+                    rate = elapsed / max(1, done_groups)
+                    remain = rate * max(0, n_task_groups - done_groups)
+                    print(f"[PROGRESS] groups={done_groups}/{n_task_groups} ok={ok} failed={failed} skipped={skipped} | avg={rate:.2f}s/group ETA={remain/60:.1f}min")
 
-            except Exception as e:
-                failed += 1
-                print(f"[ERROR] scenario {scen.scenario_id} failed: {e}")
-                if not args.continue_on_error:
-                    raise
-
-    print("\nDone.")
-    print(f"Output root: {out_root}")
-    print(f"Manifest: {manifest_path}")
-    print(f"Scenarios attempted: {len(scenarios)}  ok={ok}  skipped={skipped}  failed={failed}")
+    dt = time.time() - t0
+    print(f"[DONE] ok={ok} failed={failed} skipped={skipped} elapsed={dt:.1f}s")
 
 
 if __name__ == "__main__":

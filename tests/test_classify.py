@@ -1,3 +1,12 @@
+'''
+python -u -m models.test_classify \
+  --data_root data/simulate/L-TOWN-A/leakage/dataset_sc48 \
+  --predictor_ckpt results/L-TOWN-A/predictor_v1.ckpt \
+  --pipe_a p395 --pipe_b p42 \
+  --residual_source predictor --oracle_sensor_source gt \
+  --train_scenes_per_pipe 36 \
+  --n_offsets 10 --C 100 --seed 101
+'''
 from __future__ import annotations
 import argparse
 import json

@@ -2,8 +2,8 @@
 normal_generation.py
 
 用途：
-- 基于 normal_simulator.py（NormalSimExecutor）批量生成“无泄漏”正常窗口数据，
-  用于训练状态估计/正常预测器（推荐：sensor -> sensor）。
+- 基于 normal_simulator.py 批量生成“无泄漏”正常窗口数据，
+  用于训练状态估计/正常预测器。
 - 输出：manifest.jsonl + 每个窗口一个目录。
 
 输出目录结构：
