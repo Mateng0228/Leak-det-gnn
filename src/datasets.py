@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
+import h5py
 import torch
 from torch.utils.data import Dataset
 
@@ -109,37 +110,16 @@ def compute_sensor_stats_from_normal(
 # IO helpers
 # ----------------------------
 
-def _load_sensor_frame(csv_path: Path, expected_sensor_ids: Optional[Sequence[str]]) -> pd.DataFrame:
-    """Load sensor frame robustly for both 'datetime' column and index-column csv styles."""
-    df = pd.read_csv(csv_path)
-    if "datetime" in df.columns:
-        df["datetime"] = pd.to_datetime(df["datetime"])
-        df = df.set_index("datetime")
-    else:
-        # Fallback: first column is timestamp-like and not a sensor column.
-        first_col = str(df.columns[0]) if len(df.columns) > 0 else None
-        if first_col is None:
-            raise ValueError(f"Empty csv: {csv_path}")
-        if expected_sensor_ids is None or first_col not in set(expected_sensor_ids):
-            try:
-                dt = pd.to_datetime(df.iloc[:, 0])
-                df = df.iloc[:, 1:].copy()
-                df.index = dt
-            except Exception as e:
-                raise ValueError(f"CSV missing datetime column and first column is not parseable as datetime: {csv_path}") from e
-        else:
-            raise ValueError(f"CSV missing datetime column: {csv_path}")
-    if expected_sensor_ids is not None:
-        df = _ensure_sensor_order(df, expected_sensor_ids)
-    return df.astype(np.float32)
+def _require_scene_uid(row: Dict[str, Any]) -> str:
+    if row.get("scene_uid") is None:
+        raise ValueError("Each scene row must include 'scene_uid'")
+    return str(row["scene_uid"])
 
 
-def _canonical_scene_key(row: Dict[str, Any]) -> str:
-    if row.get("scene_uid") is not None:
-        return str(row["scene_uid"])
-    root = str(row.get("data_root", ""))
-    sid = str(row.get("scenario_id", ""))
-    return f"{root}::{sid}"
+def _require_h5_full_path(row: Dict[str, Any]) -> Path:
+    if row.get("h5_full_path") is None:
+        raise ValueError("Each scene row must include absolute 'h5_full_path'")
+    return Path(str(row["h5_full_path"]))
 
 
 def _normalize_pipe_list(row: Dict[str, Any]) -> List[str]:
@@ -160,9 +140,7 @@ def _normalize_pipe_list(row: Dict[str, Any]) -> List[str]:
 # In-memory multi-leak corpus
 # -----------------------------------------------------------------------------
 class MultiLeakScenarioCorpus:
-    "In-memory paired leak/baseline corpus supporting 1/2/3-leak scenes."
-
-    CACHE_VERSION = 1
+    "In-memory paired leak/baseline corpus supporting 1/2/3-leak scenes loaded from flat HDF5 shards."
 
     def __init__(
         self,
@@ -174,18 +152,12 @@ class MultiLeakScenarioCorpus:
         step_min: int = 5,
         early_hours: float = 6.0,
         q0: float = 1e-6,
-        use_cache: bool = True,
-        cache_mode: str = "rw",  # r / rw
     ) -> None:
         self.sensor_ids = [str(s) for s in sensor_ids]
         self.standardizer = standardizer
         self.step_min = int(step_min)
         self.early_hours = float(early_hours)
         self.q0 = float(q0)
-        self.use_cache = bool(use_cache)
-        self.cache_mode = str(cache_mode).lower().strip()
-        if self.cache_mode not in {"r", "rw"}:
-            raise ValueError(f"Unknown cache_mode={cache_mode}, expect one of ['r','rw']")
 
         if pipe_ids_in_order is None:
             pid_set = set()
@@ -198,26 +170,13 @@ class MultiLeakScenarioCorpus:
         self.pipe_to_idx = {pid: i for i, pid in enumerate(self.pipe_ids_in_order)}
         self.num_pipes = len(self.pipe_ids_in_order)
 
-        # Load manifests once per root to resolve paired baselines.
-        baseline_rows_by_root: Dict[str, Dict[str, Dict[str, Any]]] = {}
-        for r in scene_rows:
-            root = str(r.get("data_root", ""))
-            if not root:
-                raise ValueError("Each scene row must include 'data_root'")
-            if root in baseline_rows_by_root:
-                continue
-            manifest = _filter_ok(_read_manifest_jsonl(Path(root) / "manifest.jsonl"))
-            baseline_rows_by_root[root] = {str(rr["scenario_id"]): rr for rr in manifest if str(rr.get("kind", "")).lower() == "baseline"}
-
         self.scene_ids: List[str] = []
         self.scene_uid_list: List[str] = []
-        self.scene_id_to_idx: Dict[str, int] = {}
         self.scene_uid_to_idx: Dict[str, int] = {}
         self.scene_data_root: List[str] = []
         self.scene_split: List[str] = []
         self.scene_cardinality: List[int] = []
         self.scene_combo_key: List[str] = []
-        self.scene_baseline_id: List[str] = []
         self.scene_timestamps: List[pd.Index] = []
 
         self.leak_noisy_list: List[np.ndarray] = []
@@ -226,11 +185,10 @@ class MultiLeakScenarioCorpus:
         self.baseline_gt_list: List[np.ndarray] = []
         self.time_feat_list: List[np.ndarray] = []
 
-        # Multi-leak labels.
         self.scene_leak_pipe_ids: List[List[str]] = []
-        self.scene_leak_pipe_indices: List[np.ndarray] = []         # (K,)
-        self.scene_active_member_mask: List[np.ndarray] = []        # (T, K) bool
-        self.scene_any_active_idx: List[np.ndarray] = []            # union-active indices
+        self.scene_leak_pipe_indices: List[np.ndarray] = []
+        self.scene_active_member_mask: List[np.ndarray] = []
+        self.scene_any_active_idx: List[np.ndarray] = []
         self.scene_early_idx: List[np.ndarray] = []
         self.scene_late_idx: List[np.ndarray] = []
         self.scene_first_activation: List[int] = []
@@ -241,256 +199,170 @@ class MultiLeakScenarioCorpus:
         if early_steps <= 0:
             raise ValueError(f"Invalid early_steps={early_steps}")
 
+        def _decode_str(x: Any) -> str:
+            if isinstance(x, bytes):
+                return x.decode('utf-8')
+            if isinstance(x, np.bytes_):
+                return x.astype(str)
+            return str(x)
+
+        def _load_timeseries_from_h5(h5: Any, prefix: str, group_idx: int) -> Optional[Dict[str, Any]]:
+            off_key = f"{prefix}_offsets"
+            len_key = f"{prefix}_lengths"
+            if off_key not in h5 or len_key not in h5:
+                return None
+            offset = int(h5[off_key][group_idx])
+            length = int(h5[len_key][group_idx])
+            cols_json = _decode_str(h5[f"{prefix}_columns_json"][group_idx]) if f"{prefix}_columns_json" in h5 else ''
+            meta_json = _decode_str(h5[f"{prefix}_meta_json"][group_idx]) if f"{prefix}_meta_json" in h5 else ''
+            if offset < 0 or length <= 0:
+                return None
+            ts = np.asarray(h5[f"{prefix}_timestamps"][offset: offset + length], dtype=np.int64)
+            vals = np.asarray(h5[f"{prefix}_values"][offset: offset + length], dtype=np.float32)
+            cols = json.loads(cols_json) if cols_json else []
+            meta_obj = json.loads(meta_json) if meta_json else {}
+            return {
+                'timestamps_ns': ts,
+                'values': vals,
+                'columns': [str(c) for c in cols],
+                'meta': meta_obj,
+            }
+
+        def _reorder_matrix_columns(values: np.ndarray, cols: Sequence[str], expected_cols: Sequence[str], *, what: str) -> np.ndarray:
+            col_to_idx = {str(c): i for i, c in enumerate(cols)}
+            missing = [str(c) for c in expected_cols if str(c) not in col_to_idx]
+            if missing:
+                raise ValueError(f"Missing columns in {what}: {missing[:10]} (and {max(0, len(missing)-10)} more)")
+            order = [col_to_idx[str(c)] for c in expected_cols]
+            return np.asarray(values[:, order], dtype=np.float32)
+
+        def _build_scene_payload_from_h5(row: Dict[str, Any], h5: Any, early_steps: int) -> Dict[str, Any]:
+            group_idx = int(row['h5_group_index'])
+            leak_pipe_ids = [str(x) for x in _normalize_pipe_list(row)]
+            leak_noisy = _load_timeseries_from_h5(h5, 'leak_sensors', group_idx)
+            baseline_noisy = _load_timeseries_from_h5(h5, 'baseline_sensors', group_idx)
+            leak_gt = _load_timeseries_from_h5(h5, 'leak_sensors_gt', group_idx)
+            baseline_gt = _load_timeseries_from_h5(h5, 'baseline_sensors_gt', group_idx)
+            leak_flow = _load_timeseries_from_h5(h5, 'leak_flow_m3h', group_idx)
+            required = {
+                'leak_sensors': leak_noisy,
+                'baseline_sensors': baseline_noisy,
+                'leak_sensors_gt': leak_gt,
+                'baseline_sensors_gt': baseline_gt,
+                'leak_flow_m3h': leak_flow,
+            }
+            missing = [k for k, v in required.items() if v is None]
+            if missing:
+                raise ValueError(f"Missing required HDF5 entries for group_idx={group_idx}: {missing}")
+
+            T = int(leak_noisy['values'].shape[0])
+            for name, ent in required.items():
+                if int(ent['values'].shape[0]) != T:
+                    raise ValueError(f"Length mismatch for group_idx={group_idx}: {name}={ent['values'].shape[0]} vs leak_sensors={T}")
+                if not np.array_equal(ent['timestamps_ns'], leak_noisy['timestamps_ns']):
+                    raise ValueError(f"Timestamp mismatch for group_idx={group_idx}: {name} vs leak_sensors")
+
+            leak_noisy_arr = _reorder_matrix_columns(leak_noisy['values'], leak_noisy['columns'], self.sensor_ids, what='leak_sensors')
+            baseline_noisy_arr = _reorder_matrix_columns(baseline_noisy['values'], baseline_noisy['columns'], self.sensor_ids, what='baseline_sensors')
+            leak_gt_arr = _reorder_matrix_columns(leak_gt['values'], leak_gt['columns'], self.sensor_ids, what='leak_sensors_gt')
+            baseline_gt_arr = _reorder_matrix_columns(baseline_gt['values'], baseline_gt['columns'], self.sensor_ids, what='baseline_sensors_gt')
+            q_mat = _reorder_matrix_columns(leak_flow['values'], leak_flow['columns'], leak_pipe_ids, what='leak_flow_m3h')
+
+            active_member_mask = q_mat > self.q0
+            any_active = np.any(active_member_mask, axis=1)
+            if not np.any(any_active):
+                raise ValueError(f"Leak scene {row.get('group_uid', group_idx)} has no active leak samples over q0={self.q0}")
+            tau_any = int(np.argmax(any_active))
+            any_active_idx = np.flatnonzero(any_active).astype(np.int64)
+            early_end = int(min(tau_any + early_steps, T))
+            early_idx = np.asarray([int(t) for t in any_active_idx.tolist() if int(t) < early_end], dtype=np.int64)
+            late_idx = np.asarray([int(t) for t in any_active_idx.tolist() if int(t) >= early_end], dtype=np.int64)
+
+            timestamps = pd.to_datetime(np.asarray(leak_noisy['timestamps_ns'], dtype=np.int64))
+            time_feat = make_time_features(pd.DatetimeIndex(timestamps)).astype(np.float32)
+            scene_uid = _require_scene_uid(row)
+            source_id = str(row.get('leak_scenario_id', row.get('scenario_id', scene_uid)))
+            return {
+                'scene_id': source_id,
+                'scene_uid': scene_uid,
+                'leak_pipe_ids': leak_pipe_ids,
+                'timestamps': pd.DatetimeIndex(timestamps),
+                'leak_noisy': leak_noisy_arr,
+                'baseline_noisy': baseline_noisy_arr,
+                'leak_gt': leak_gt_arr,
+                'baseline_gt': baseline_gt_arr,
+                'time_feat': time_feat,
+                'active_member_mask': active_member_mask.astype(np.bool_, copy=False),
+                'any_active_idx': any_active_idx,
+                'early_idx': early_idx,
+                'late_idx': late_idx,
+                'first_activation': tau_any,
+                'early_end': early_end,
+            }
+
         seen_scene_keys: set[str] = set()
-        for r in scene_rows:
-            scene_key = _canonical_scene_key(r)
-            if scene_key in seen_scene_keys:
-                continue
-            seen_scene_keys.add(scene_key)
-
-            root = str(r["data_root"])
-            sid = str(r["scenario_id"])
-            split = str(r.get("split", ""))
-            combo_key = str(r.get("combo_key", sid))
-            leak_pipe_ids = _normalize_pipe_list(r)
-            if any(pid not in self.pipe_to_idx for pid in leak_pipe_ids):
-                bad = [pid for pid in leak_pipe_ids if pid not in self.pipe_to_idx]
-                raise ValueError(f"Unknown leak pipe ids {bad} for scene {sid}")
-            leak_pipe_indices = np.asarray([self.pipe_to_idx[pid] for pid in leak_pipe_ids], dtype=np.int64)
-            card = int(r.get("cardinality", len(leak_pipe_ids)))
-
-            paired_id = str(r.get("paired_scenario_id", ""))
-            baseline_rows = baseline_rows_by_root[root]
-            if paired_id not in baseline_rows:
-                raise ValueError(f"Leak scene {sid} has missing baseline paired_scenario_id={paired_id} in root={root}")
-
-            cache_path = self._scene_cache_path(root=root, scene_id=sid)
-            payload: Optional[Dict[str, Any]] = None
-            if self.use_cache and self.cache_mode in {"r", "rw"}:
-                payload = self._try_load_cache(
-                    cache_path=cache_path,
-                    scene_id=sid,
-                    paired_id=paired_id,
-                    leak_pipe_ids=leak_pipe_ids,
-                    early_steps=early_steps,
-                )
-
-            if payload is None:
-                payload = self._build_scene_payload_from_csv(
-                    root=root,
-                    scene_id=sid,
-                    paired_id=paired_id,
-                    leak_pipe_ids=leak_pipe_ids,
-                    early_steps=early_steps,
-                )
-                if self.use_cache and self.cache_mode == "rw":
-                    self._try_save_cache(cache_path=cache_path, payload=payload)
-
-            # Validate current global pipe ordering and derive current indices.
-            if any(pid not in self.pipe_to_idx for pid in payload["leak_pipe_ids"]):
-                bad = [pid for pid in payload["leak_pipe_ids"] if pid not in self.pipe_to_idx]
-                raise ValueError(f"Unknown leak pipe ids {bad} in payload for scene {sid}")
-            leak_pipe_indices = np.asarray([self.pipe_to_idx[pid] for pid in payload["leak_pipe_ids"]], dtype=np.int64)
-
-            leak_noisy_arr = payload["leak_noisy"]
-            base_noisy_arr = payload["baseline_noisy"]
-            leak_gt_arr = payload["leak_gt"]
-            base_gt_arr = payload["baseline_gt"]
-            if self.standardizer is not None:
-                leak_noisy_arr = self.standardizer.transform(leak_noisy_arr).astype(np.float32, copy=False)
-                base_noisy_arr = self.standardizer.transform(base_noisy_arr).astype(np.float32, copy=False)
-                leak_gt_arr = self.standardizer.transform(leak_gt_arr).astype(np.float32, copy=False)
-                base_gt_arr = self.standardizer.transform(base_gt_arr).astype(np.float32, copy=False)
-
-            scene_idx = len(self.scene_ids)
-            self.scene_ids.append(sid)
-            self.scene_uid_list.append(scene_key)
-            self.scene_id_to_idx[f"{root}::{sid}"] = scene_idx
-            self.scene_uid_to_idx[scene_key] = scene_idx
-            self.scene_data_root.append(root)
-            self.scene_split.append(split)
-            self.scene_cardinality.append(card)
-            self.scene_combo_key.append(combo_key)
-            self.scene_baseline_id.append(paired_id)
-            self.scene_timestamps.append(payload["timestamps"])
-            self.leak_noisy_list.append(np.ascontiguousarray(leak_noisy_arr))
-            self.baseline_noisy_list.append(np.ascontiguousarray(base_noisy_arr))
-            self.leak_gt_list.append(np.ascontiguousarray(leak_gt_arr))
-            self.baseline_gt_list.append(np.ascontiguousarray(base_gt_arr))
-            self.time_feat_list.append(np.ascontiguousarray(payload["time_feat"]))
-            self.scene_leak_pipe_ids.append(list(payload["leak_pipe_ids"]))
-            self.scene_leak_pipe_indices.append(leak_pipe_indices)
-            self.scene_active_member_mask.append(np.ascontiguousarray(payload["active_member_mask"].astype(np.bool_)))
-            self.scene_any_active_idx.append(np.ascontiguousarray(payload["any_active_idx"].astype(np.int64)))
-            self.scene_early_idx.append(np.ascontiguousarray(payload["early_idx"].astype(np.int64)))
-            self.scene_late_idx.append(np.ascontiguousarray(payload["late_idx"].astype(np.int64)))
-            self.scene_first_activation.append(int(payload["first_activation"]))
-            self.scene_early_end.append(int(payload["early_end"]))
-
-    def _scene_cache_path(self, *, root: str, scene_id: str) -> Path:
-        return Path(root) / f"{scene_id}.npz"
-
-    def _cache_meta(self, *, scene_id: str, paired_id: str, leak_pipe_ids: Sequence[str], early_steps: int) -> Dict[str, Any]:
-        return {
-            "cache_version": int(self.CACHE_VERSION),
-            "scene_id": str(scene_id),
-            "paired_id": str(paired_id),
-            "sensor_ids": np.asarray(self.sensor_ids),
-            "leak_pipe_ids": np.asarray([str(x) for x in leak_pipe_ids]),
-            "step_min": int(self.step_min),
-            "early_hours": float(self.early_hours),
-            "early_steps": int(early_steps),
-            "q0": float(self.q0),
-        }
-
-    def _try_load_cache(
-        self,
-        *,
-        cache_path: Path,
-        scene_id: str,
-        paired_id: str,
-        leak_pipe_ids: Sequence[str],
-        early_steps: int,
-    ) -> Optional[Dict[str, Any]]:
-        if not cache_path.exists():
-            return None
+        h5_handles: Dict[str, Any] = {}
         try:
-            with np.load(cache_path, allow_pickle=False) as z:
-                cache_version = int(np.asarray(z["cache_version"]).item())
-                if cache_version != int(self.CACHE_VERSION):
-                    return None
-                if str(np.asarray(z["scene_id"]).item()) != str(scene_id):
-                    return None
-                if str(np.asarray(z["paired_id"]).item()) != str(paired_id):
-                    return None
-                if int(np.asarray(z["step_min"]).item()) != int(self.step_min):
-                    return None
-                if int(np.asarray(z["early_steps"]).item()) != int(early_steps):
-                    return None
-                if not np.isclose(float(np.asarray(z["q0"]).item()), float(self.q0)):
-                    return None
-                sensor_ids = [str(x) for x in z["sensor_ids"].tolist()]
-                if sensor_ids != self.sensor_ids:
-                    return None
-                cached_pipe_ids = [str(x) for x in z["leak_pipe_ids"].tolist()]
-                if cached_pipe_ids != [str(x) for x in leak_pipe_ids]:
-                    return None
+            for r in scene_rows:
+                scene_uid = _require_scene_uid(r)
+                if scene_uid in seen_scene_keys:
+                    continue
+                seen_scene_keys.add(scene_uid)
 
-                timestamps_ns = z["timestamps_ns"].astype(np.int64, copy=False)
-                payload = {
-                    "timestamps": pd.to_datetime(timestamps_ns),
-                    "leak_pipe_ids": cached_pipe_ids,
-                    "leak_noisy": z["leak_noisy"].astype(np.float32, copy=False),
-                    "baseline_noisy": z["baseline_noisy"].astype(np.float32, copy=False),
-                    "leak_gt": z["leak_gt"].astype(np.float32, copy=False),
-                    "baseline_gt": z["baseline_gt"].astype(np.float32, copy=False),
-                    "time_feat": z["time_feat"].astype(np.float32, copy=False),
-                    "active_member_mask": z["active_member_mask"].astype(np.bool_, copy=False),
-                    "any_active_idx": z["any_active_idx"].astype(np.int64, copy=False),
-                    "early_idx": z["early_idx"].astype(np.int64, copy=False),
-                    "late_idx": z["late_idx"].astype(np.int64, copy=False),
-                    "first_activation": int(np.asarray(z["first_activation"]).item()),
-                    "early_end": int(np.asarray(z["early_end"]).item()),
-                }
-                return payload
-        except Exception:
-            return None
+                root = str(r['data_root'])
+                split = str(r.get('split', ''))
+                combo_key = str(r.get('combo_key', scene_uid))
+                leak_pipe_ids = _normalize_pipe_list(r)
+                if any(pid not in self.pipe_to_idx for pid in leak_pipe_ids):
+                    bad = [pid for pid in leak_pipe_ids if pid not in self.pipe_to_idx]
+                    raise ValueError(f"Unknown leak pipe ids {bad} for scene {scene_uid}")
+                leak_pipe_indices = np.asarray([self.pipe_to_idx[pid] for pid in leak_pipe_ids], dtype=np.int64)
+                card = int(r.get('cardinality', r.get('n_leaks', len(leak_pipe_ids))))
 
-    def _try_save_cache(self, *, cache_path: Path, payload: Dict[str, Any]) -> None:
-        tmp_path = cache_path.with_suffix(cache_path.suffix + ".tmp")
-        try:
-            arrs = self._cache_meta(
-                scene_id=payload["scene_id"],
-                paired_id=payload["paired_id"],
-                leak_pipe_ids=payload["leak_pipe_ids"],
-                early_steps=int(payload["early_steps"]),
-            )
-            arrs.update({
-                "timestamps_ns": np.asarray(pd.DatetimeIndex(payload["timestamps"]).asi8, dtype=np.int64),
-                "leak_noisy": np.asarray(payload["leak_noisy"], dtype=np.float32),
-                "baseline_noisy": np.asarray(payload["baseline_noisy"], dtype=np.float32),
-                "leak_gt": np.asarray(payload["leak_gt"], dtype=np.float32),
-                "baseline_gt": np.asarray(payload["baseline_gt"], dtype=np.float32),
-                "time_feat": np.asarray(payload["time_feat"], dtype=np.float32),
-                "active_member_mask": np.asarray(payload["active_member_mask"], dtype=np.bool_),
-                "any_active_idx": np.asarray(payload["any_active_idx"], dtype=np.int64),
-                "early_idx": np.asarray(payload["early_idx"], dtype=np.int64),
-                "late_idx": np.asarray(payload["late_idx"], dtype=np.int64),
-                "first_activation": np.asarray(int(payload["first_activation"]), dtype=np.int64),
-                "early_end": np.asarray(int(payload["early_end"]), dtype=np.int64),
-            })
-            np.savez_compressed(tmp_path, **arrs)
-            Path(tmp_path).replace(cache_path)
-        except Exception:
-            try:
-                if Path(tmp_path).exists():
-                    Path(tmp_path).unlink()
-            except Exception:
-                pass
+                h5_path = _require_h5_full_path(r)
+                h5_key = str(h5_path)
+                if h5_key not in h5_handles:
+                    h5_handles[h5_key] = h5py.File(str(h5_path), 'r')
+                payload = _build_scene_payload_from_h5(r, h5_handles[h5_key], early_steps)
 
-    def _build_scene_payload_from_csv(
-        self,
-        *,
-        root: str,
-        scene_id: str,
-        paired_id: str,
-        leak_pipe_ids: Sequence[str],
-        early_steps: int,
-    ) -> Dict[str, Any]:
-        leak_noisy_df = _load_sensor_frame(Path(root) / scene_id / "sensors.csv", expected_sensor_ids=self.sensor_ids)
-        leak_gt_df = _load_sensor_frame(Path(root) / scene_id / "sensors_gt.csv", expected_sensor_ids=self.sensor_ids)
-        base_noisy_df = _load_sensor_frame(Path(root) / paired_id / "sensors.csv", expected_sensor_ids=self.sensor_ids)
-        base_gt_df = _load_sensor_frame(Path(root) / paired_id / "sensors_gt.csv", expected_sensor_ids=self.sensor_ids)
+                leak_noisy_arr = payload['leak_noisy']
+                base_noisy_arr = payload['baseline_noisy']
+                leak_gt_arr = payload['leak_gt']
+                base_gt_arr = payload['baseline_gt']
+                if self.standardizer is not None:
+                    leak_noisy_arr = self.standardizer.transform(leak_noisy_arr).astype(np.float32, copy=False)
+                    base_noisy_arr = self.standardizer.transform(base_noisy_arr).astype(np.float32, copy=False)
+                    leak_gt_arr = self.standardizer.transform(leak_gt_arr).astype(np.float32, copy=False)
+                    base_gt_arr = self.standardizer.transform(base_gt_arr).astype(np.float32, copy=False)
 
-        if leak_noisy_df.shape != leak_gt_df.shape or base_noisy_df.shape != base_gt_df.shape:
-            raise ValueError(f"Noisy/GT shape mismatch for leak={scene_id} or baseline={paired_id}")
-        if leak_noisy_df.shape != base_noisy_df.shape:
-            raise ValueError(f"Pair shape mismatch: leak={scene_id} {tuple(leak_noisy_df.shape)} vs baseline={paired_id} {tuple(base_noisy_df.shape)}")
-        if not leak_noisy_df.index.equals(base_noisy_df.index):
-            raise ValueError(f"Timestamp mismatch between leak={scene_id} and baseline={paired_id}")
-
-        flow_path = Path(root) / scene_id / "leak_flow_m3h.csv"
-        df_q = pd.read_csv(flow_path, index_col=0, parse_dates=True)
-        missing_cols = [pid for pid in leak_pipe_ids if pid not in df_q.columns]
-        if missing_cols:
-            raise ValueError(f"Missing leak flow columns {missing_cols} in {flow_path}")
-        q_mat = df_q.loc[:, list(leak_pipe_ids)].to_numpy(dtype=np.float32)  # (T, K)
-        T = leak_noisy_df.shape[0]
-        if q_mat.shape[0] != T:
-            raise ValueError(f"Length mismatch for {scene_id}: leak_flow={q_mat.shape[0]} sensors={T}")
-
-        active_member_mask = q_mat > self.q0  # (T, K)
-        any_active = np.any(active_member_mask, axis=1)
-        if not np.any(any_active):
-            raise ValueError(f"Leak scene {scene_id} has no active leak samples over q0={self.q0}")
-        tau_any = int(np.argmax(any_active))
-        any_active_idx = np.flatnonzero(any_active).astype(np.int64)
-        early_end = int(min(tau_any + early_steps, T))
-        early_idx = np.asarray([int(t) for t in any_active_idx.tolist() if int(t) < early_end], dtype=np.int64)
-        late_idx = np.asarray([int(t) for t in any_active_idx.tolist() if int(t) >= early_end], dtype=np.int64)
-
-        timestamps = leak_noisy_df.index
-        time_feat = make_time_features(timestamps).astype(np.float32)
-
-        payload = {
-            "scene_id": str(scene_id),
-            "paired_id": str(paired_id),
-            "leak_pipe_ids": [str(x) for x in leak_pipe_ids],
-            "timestamps": timestamps,
-            "leak_noisy": leak_noisy_df.to_numpy(dtype=np.float32),
-            "baseline_noisy": base_noisy_df.to_numpy(dtype=np.float32),
-            "leak_gt": leak_gt_df.to_numpy(dtype=np.float32),
-            "baseline_gt": base_gt_df.to_numpy(dtype=np.float32),
-            "time_feat": time_feat,
-            "active_member_mask": active_member_mask.astype(np.bool_, copy=False),
-            "any_active_idx": any_active_idx,
-            "early_idx": early_idx,
-            "late_idx": late_idx,
-            "first_activation": tau_any,
-            "early_end": early_end,
-            "early_steps": int(early_steps),
-        }
-        return payload
+                scene_idx = len(self.scene_ids)
+                self.scene_ids.append(str(payload['scene_id']))
+                self.scene_uid_list.append(str(payload['scene_uid']))
+                self.scene_uid_to_idx[str(payload['scene_uid'])] = scene_idx
+                self.scene_data_root.append(root)
+                self.scene_split.append(split)
+                self.scene_cardinality.append(card)
+                self.scene_combo_key.append(combo_key)
+                self.scene_timestamps.append(payload['timestamps'])
+                self.leak_noisy_list.append(np.ascontiguousarray(leak_noisy_arr))
+                self.baseline_noisy_list.append(np.ascontiguousarray(base_noisy_arr))
+                self.leak_gt_list.append(np.ascontiguousarray(leak_gt_arr))
+                self.baseline_gt_list.append(np.ascontiguousarray(base_gt_arr))
+                self.time_feat_list.append(np.ascontiguousarray(payload['time_feat']))
+                self.scene_leak_pipe_ids.append(list(payload['leak_pipe_ids']))
+                self.scene_leak_pipe_indices.append(leak_pipe_indices)
+                self.scene_active_member_mask.append(np.ascontiguousarray(payload['active_member_mask'].astype(np.bool_)))
+                self.scene_any_active_idx.append(np.ascontiguousarray(payload['any_active_idx'].astype(np.int64)))
+                self.scene_early_idx.append(np.ascontiguousarray(payload['early_idx'].astype(np.int64)))
+                self.scene_late_idx.append(np.ascontiguousarray(payload['late_idx'].astype(np.int64)))
+                self.scene_first_activation.append(int(payload['first_activation']))
+                self.scene_early_end.append(int(payload['early_end']))
+        finally:
+            for h5 in h5_handles.values():
+                try:
+                    h5.close()
+                except Exception:
+                    pass
 
     def get_sensor_node_ids(self) -> List[str]:
         return list(self.sensor_ids)
@@ -501,44 +373,35 @@ class MultiLeakScenarioCorpus:
     def scene_idx_from_rows(self, rows: Sequence[Dict[str, Any]]) -> List[int]:
         out: List[int] = []
         for r in rows:
-            key = _canonical_scene_key(r)
-            if key in self.scene_uid_to_idx:
-                out.append(int(self.scene_uid_to_idx[key]))
-                continue
-            root = str(r.get("data_root", ""))
-            sid = str(r.get("scenario_id", ""))
-            key2 = f"{root}::{sid}"
-            if key2 not in self.scene_id_to_idx:
-                raise KeyError(f"scene row not found in corpus: scene_uid={key}, fallback={key2}")
-            out.append(int(self.scene_id_to_idx[key2]))
+            key = _require_scene_uid(r)
+            if key not in self.scene_uid_to_idx:
+                raise KeyError(f"scene row not found in corpus: scene_uid={key}")
+            out.append(int(self.scene_uid_to_idx[key]))
         return out
 
     def get_scene_arrays(self, scene_idx: int) -> Dict[str, Any]:
         return {
-            "scenario_id": self.scene_ids[scene_idx],
-            "scene_uid": self.scene_uid_list[scene_idx],
-            "data_root": self.scene_data_root[scene_idx],
-            "split": self.scene_split[scene_idx],
-            "combo_key": self.scene_combo_key[scene_idx],
-            "scene_cardinality": int(self.scene_cardinality[scene_idx]),
-            "baseline_id": self.scene_baseline_id[scene_idx],
-            "timestamps": self.scene_timestamps[scene_idx],
-            "leak_noisy": self.leak_noisy_list[scene_idx],
-            "baseline_noisy": self.baseline_noisy_list[scene_idx],
-            "leak_gt": self.leak_gt_list[scene_idx],
-            "baseline_gt": self.baseline_gt_list[scene_idx],
-            "time_feat": self.time_feat_list[scene_idx],
-            "leak_pipe_ids": self.scene_leak_pipe_ids[scene_idx],
-            "leak_pipe_indices": self.scene_leak_pipe_indices[scene_idx],
-            "active_member_mask": self.scene_active_member_mask[scene_idx],
-            "any_active_idx": self.scene_any_active_idx[scene_idx],
-            "early_idx": self.scene_early_idx[scene_idx],
-            "late_idx": self.scene_late_idx[scene_idx],
-            "first_activation": int(self.scene_first_activation[scene_idx]),
-            "early_end": int(self.scene_early_end[scene_idx]),
+            'scenario_id': self.scene_ids[scene_idx],
+            'scene_uid': self.scene_uid_list[scene_idx],
+            'data_root': self.scene_data_root[scene_idx],
+            'split': self.scene_split[scene_idx],
+            'combo_key': self.scene_combo_key[scene_idx],
+            'scene_cardinality': int(self.scene_cardinality[scene_idx]),
+            'timestamps': self.scene_timestamps[scene_idx],
+            'leak_noisy': self.leak_noisy_list[scene_idx],
+            'baseline_noisy': self.baseline_noisy_list[scene_idx],
+            'leak_gt': self.leak_gt_list[scene_idx],
+            'baseline_gt': self.baseline_gt_list[scene_idx],
+            'time_feat': self.time_feat_list[scene_idx],
+            'leak_pipe_ids': self.scene_leak_pipe_ids[scene_idx],
+            'leak_pipe_indices': self.scene_leak_pipe_indices[scene_idx],
+            'active_member_mask': self.scene_active_member_mask[scene_idx],
+            'any_active_idx': self.scene_any_active_idx[scene_idx],
+            'early_idx': self.scene_early_idx[scene_idx],
+            'late_idx': self.scene_late_idx[scene_idx],
+            'first_activation': int(self.scene_first_activation[scene_idx]),
+            'early_end': int(self.scene_early_end[scene_idx]),
         }
-
-
 
 # -----------------------------------------------------------------------------
 # Window dataset

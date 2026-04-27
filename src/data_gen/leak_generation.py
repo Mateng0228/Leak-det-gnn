@@ -3,27 +3,90 @@ import argparse
 import json
 import os
 import random
+import re
 import shutil
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import wntr
+import h5py
 import numpy as np
 import pandas as pd
 
 from config_io import SimConfig
-from leak_generation import (
-    parse_duration,
-    sanitize_id,
-    find_next_sid,
-    load_all_pipe_ids,
-    pick_pipes,
-    random_scenario_start,
-    parse_tiers,
-    build_single_leak_scenario,
-    build_no_leak_scenario,
-)
-from leak_simulator import LeakSimExecutor, LeakScenario
+from leak_simulator import LeakSimExecutor, LeakScenario, LeakRecord
+
+H5_STR_DTYPE = h5py.string_dtype(encoding="utf-8")
+
+# -------------------------- utils--------------------------
+
+def parse_duration(s: str) -> pd.Timedelta:
+    s = str(s).strip().lower()
+    if s.endswith("h"):
+        return pd.Timedelta(hours=float(s[:-1]))
+    if s.endswith("d"):
+        return pd.Timedelta(days=float(s[:-1]))
+    if s.endswith("m") and s[:-1].replace(".", "", 1).isdigit():
+        return pd.Timedelta(minutes=float(s[:-1]))
+    if s.endswith("min"):
+        return pd.Timedelta(minutes=float(s[:-3]))
+    return pd.Timedelta(s)
+
+
+def align_duration_to_step(total: pd.Timedelta, step_min: int) -> pd.Timedelta:
+    "将场景总时长向下对齐到仿真步长"
+    total = pd.Timedelta(total)
+    step = pd.Timedelta(minutes=int(step_min))
+    if step <= pd.Timedelta(0):
+        raise ValueError("step_min must be positive")
+    if total <= pd.Timedelta(0):
+        raise ValueError("total duration must be positive")
+
+    n_steps = int(total // step)
+    if n_steps <= 0:
+        return step
+    aligned_steps = max(1, n_steps - 1)
+    return aligned_steps * step
+
+
+def sanitize_id(s: str) -> str:
+    s = str(s).strip()
+    s = re.sub(r"[^a-zA-Z0-9_\-\.]+", "_", s)
+    s = re.sub(r"_+", "_", s)
+    return s.strip("_")
+
+
+def load_all_pipe_ids(inp_path: str) -> List[str]:
+    wn = wntr.network.WaterNetworkModel(inp_path)
+    return list(wn.pipe_name_list)
+
+
+def pick_pipes(pipe_ids: List[str], ratio: float, max_pipes: Optional[int], rng: np.random.Generator) -> List[str]:
+    ratio = float(ratio)
+    ratio = min(max(ratio, 0.0), 1.0)
+    if ratio <= 0 or not pipe_ids:
+        return []
+    n = max(1, int(round(len(pipe_ids) * ratio)))
+    if max_pipes is not None:
+        n = min(n, int(max_pipes))
+    idx = rng.choice(len(pipe_ids), size=n, replace=False)
+    return [pipe_ids[i] for i in idx]
+
+
+def random_scenario_start(anchor: pd.Timestamp, jitter_days: int, step_min: int, rng: np.random.Generator) -> pd.Timestamp:
+    d = int(rng.integers(0, max(1, jitter_days + 1)))
+    steps_per_day = int(24 * 60 // step_min)
+    k = int(rng.integers(0, max(1, steps_per_day)))
+    return pd.Timestamp(anchor) + pd.Timedelta(days=d, minutes=k * step_min)
+
+
+def parse_tiers(tiers_str: List[str]) -> List[Tuple[float, float]]:
+    tiers: List[Tuple[float, float]] = []
+    for t in tiers_str:
+        lo, hi = t.split(",")
+        tiers.append((float(lo), float(hi)))
+    return tiers
 
 
 def build_balanced_tier_sequence(num_groups: int, num_tiers: int, rng: np.random.Generator) -> List[int]:
@@ -50,6 +113,103 @@ def ensure_removed(path: Path) -> None:
 def append_manifest_line(manifest_path: Path, obj: Dict) -> None:
     with open(manifest_path, "a", encoding="utf-8") as f:
         f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+# -------------------------- scenario builders --------------------------
+
+def build_single_leak_scenario(
+    *,
+    scenario_id: str,
+    scenario_start: pd.Timestamp,
+    pre: pd.Timedelta,
+    growth: pd.Timedelta,
+    post: pd.Timedelta,
+    pipe_id: str,
+    leak_type: str,
+    leak_diameter_m: float,
+    step_min: int,
+) -> LeakScenario:
+    scenario_start = pd.Timestamp(scenario_start)
+
+    if leak_type == "abrupt":
+        leak_start = scenario_start + pre
+        leak_peak = None
+        leak_end = leak_start + post
+        total = pre + post
+    elif leak_type == "incipient":
+        leak_start = scenario_start + pre
+        leak_peak = leak_start + growth
+        leak_end = leak_peak + post
+        total = pre + growth + post
+    else:
+        raise ValueError(f"unknown leak_type={leak_type}")
+
+    duration_td = align_duration_to_step(total, step_min)
+
+    rec = LeakRecord(
+        leak_id="1",
+        pipe_id=pipe_id,
+        leak_type=leak_type,
+        start_datetime=leak_start,
+        peak_datetime=leak_peak,
+        end_datetime=leak_end,
+        leak_diameter_m=float(leak_diameter_m),
+        discharge_coeff=None,
+    )
+    return LeakScenario(
+        scenario_id=scenario_id,
+        start_datetime=scenario_start,
+        duration_seconds=int(duration_td.total_seconds()),
+        leak_records=[rec],
+    )
+
+
+def build_no_leak_scenario(*, scenario_id: str, scenario_start: pd.Timestamp, duration: pd.Timedelta, step_min: int) -> LeakScenario:
+    duration_td = align_duration_to_step(duration, step_min)
+    return LeakScenario(
+        scenario_id=scenario_id,
+        start_datetime=pd.Timestamp(scenario_start),
+        duration_seconds=int(duration_td.total_seconds()),
+        leak_records=[],
+    )
+
+
+def _extract_sid(name: str) -> int:
+    m = re.match(r"^(\d{6})", str(name))
+    return int(m.group(1)) if m else 0
+
+
+def find_next_sid(out_root: Path, manifest_path: Path) -> int:
+    max_sid = 0
+    if manifest_path.exists():
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                for key in ("scenario_id", "baseline_scenario_id", "leak_scenario_id"):
+                    sid = _extract_sid(str(obj.get(key, "")))
+                    max_sid = max(max_sid, sid)
+    if out_root.exists():
+        for p in out_root.iterdir():
+            sid = _extract_sid(p.name)
+            max_sid = max(max_sid, sid)
+    return max_sid
+
+
+def count_existing_groups(manifest_path: Path) -> int:
+    if not manifest_path.exists():
+        return 0
+    n = 0
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                n += 1
+    return n
 
 
 def _load_worker_cfg(config_path: str, output_root: Optional[str], warmup_days: int) -> SimConfig:
@@ -84,13 +244,209 @@ def _run_scenario_in_worker(
     return ex.run_scenario(scen, ramp_update_minutes=int(ramp_update_minutes), ramp_shape=str(ramp_shape))
 
 
+def read_timeseries_csv(path: str | Path) -> Tuple[np.ndarray, np.ndarray, List[str]]:
+    df = pd.read_csv(path)
+    if df.shape[1] < 2:
+        raise ValueError(f"timeseries csv must contain timestamp + >=1 value columns: {path}")
+    ts = pd.to_datetime(df.iloc[:, 0], utc=False, errors="raise")
+    ts_i64 = ts.to_numpy(dtype="datetime64[ns]").view("int64").copy()
+    values = df.iloc[:, 1:].to_numpy(dtype=np.float32, copy=True)
+    cols = [str(c) for c in df.columns[1:]]
+    return ts_i64, values, cols
+
+
+def safe_load_json(path: Optional[str | Path]) -> Dict[str, Any]:
+    if not path:
+        return {}
+    p = Path(path)
+    if not p.exists():
+        return {}
+    with open(p, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _chunk_shape_1d(n: int, *, target: int = 8192) -> Tuple[int]:
+    return (max(1, min(int(n), int(target))),)
+
+
+def _chunk_shape_2d(nrow: int, ncol: int, *, target_rows: int = 2048) -> Tuple[int, int]:
+    return (max(1, min(int(nrow), int(target_rows))), int(ncol))
+
+
+def _require_1d_dataset(h5: h5py.File, name: str, *, dtype: Any, chunk_len: int) -> h5py.Dataset:
+    if name in h5:
+        return h5[name]
+    return h5.create_dataset(name, shape=(0,), maxshape=(None,), dtype=dtype, chunks=_chunk_shape_1d(chunk_len))
+
+
+def _require_2d_dataset(h5: h5py.File, name: str, *, dtype: Any, ncol: int, chunk_rows: int) -> h5py.Dataset:
+    if name in h5:
+        ds = h5[name]
+        if ds.ndim != 2 or int(ds.shape[1]) != int(ncol):
+            raise ValueError(f"Dataset {name} exists with incompatible shape {tuple(ds.shape)} for ncol={ncol}")
+        return ds
+    return h5.create_dataset(
+        name,
+        shape=(0, int(ncol)),
+        maxshape=(None, int(ncol)),
+        dtype=dtype,
+        chunks=_chunk_shape_2d(chunk_rows, ncol),
+    )
+
+
+def _append_1d(ds: h5py.Dataset, arr: np.ndarray) -> Tuple[int, int]:
+    arr = np.asarray(arr, dtype=ds.dtype)
+    start = int(ds.shape[0])
+    n = int(arr.shape[0])
+    ds.resize((start + n,))
+    ds[start:start + n] = arr
+    return start, n
+
+
+def _append_2d(ds: h5py.Dataset, arr: np.ndarray) -> Tuple[int, int]:
+    arr = np.asarray(arr, dtype=ds.dtype)
+    if arr.ndim != 2 or int(arr.shape[1]) != int(ds.shape[1]):
+        raise ValueError(f"Append array shape mismatch for {ds.name}: got {tuple(arr.shape)}, expect (_, {int(ds.shape[1])})")
+    start = int(ds.shape[0])
+    n = int(arr.shape[0])
+    ds.resize((start + n, int(ds.shape[1])))
+    ds[start:start + n, :] = arr
+    return start, n
+
+
+def _append_scalar(h5: h5py.File, name: str, value: Any, *, dtype: Any) -> int:
+    ds = _require_1d_dataset(h5, name, dtype=dtype, chunk_len=1024)
+    idx = int(ds.shape[0])
+    ds.resize((idx + 1,))
+    ds[idx] = value
+    return idx
+
+
+def _append_str(h5: h5py.File, name: str, value: str) -> int:
+    return _append_scalar(h5, name, str(value), dtype=H5_STR_DTYPE)
+
+
+def _append_int(h5: h5py.File, name: str, value: int) -> int:
+    return _append_scalar(h5, name, int(value), dtype=np.int64)
+
+
+def read_timeseries_entry(csv_path: str | Path, meta_json_path: Optional[str | Path] = None) -> Dict[str, Any]:
+    ts_i64, values, cols = read_timeseries_csv(csv_path)
+    meta_obj = safe_load_json(meta_json_path)
+    return {
+        "timestamps": np.asarray(ts_i64, dtype=np.int64),
+        "values": np.asarray(values, dtype=np.float32),
+        "columns_json": json.dumps(cols, ensure_ascii=False),
+        "meta_json": json.dumps(meta_obj, ensure_ascii=False) if meta_obj else "",
+    }
+
+
+def append_timeseries_to_h5(h5: h5py.File, prefix: str, entry: Optional[Dict[str, Any]]) -> Tuple[int, int]:
+    if entry is None:
+        _append_int(h5, f"{prefix}_offsets", -1)
+        _append_int(h5, f"{prefix}_lengths", 0)
+        _append_str(h5, f"{prefix}_columns_json", "")
+        _append_str(h5, f"{prefix}_meta_json", "")
+        return -1, 0
+
+    ts = np.asarray(entry["timestamps"], dtype=np.int64)
+    values = np.asarray(entry["values"], dtype=np.float32)
+    cols_json = str(entry.get("columns_json", ""))
+    meta_json = str(entry.get("meta_json", ""))
+
+    ds_ts = _require_1d_dataset(h5, f"{prefix}_timestamps", dtype=np.int64, chunk_len=max(1, len(ts)))
+    ds_val = _require_2d_dataset(h5, f"{prefix}_values", dtype=np.float32, ncol=int(values.shape[1]), chunk_rows=max(1, values.shape[0]))
+
+    offset_ts, len_ts = _append_1d(ds_ts, ts)
+    offset_val, len_val = _append_2d(ds_val, values)
+    if offset_ts != offset_val or len_ts != len_val:
+        raise RuntimeError(f"timestamp/value append mismatch for prefix={prefix}")
+
+    _append_int(h5, f"{prefix}_offsets", int(offset_ts))
+    _append_int(h5, f"{prefix}_lengths", int(len_ts))
+    _append_str(h5, f"{prefix}_columns_json", cols_json)
+    _append_str(h5, f"{prefix}_meta_json", meta_json)
+    return int(offset_ts), int(len_ts)
+
+
+def cleanup_group_raw_paths(ok_group: Optional[Dict[str, Any]]) -> None:
+    if not ok_group:
+        return
+    for side in ("baseline", "leak"):
+        info = ok_group.get(side)
+        if not info:
+            continue
+        p = info.get("scenario_dir")
+        if p:
+            ensure_removed(Path(p))
+
+
+def build_group_manifest_entry(*, ok_group: Dict[str, Any], shard_relpath: str, h5_group_index: int) -> Dict[str, Any]:
+    meta = dict(ok_group["group_meta"])
+    baseline = dict(ok_group["baseline"])
+    leak = dict(ok_group["leak"])
+    return {
+        "group_uid": str(meta["group_uid"]),
+        "status": "ok",
+        "group_id": int(meta["group_id"]),
+        "group_seed": int(meta["group_seed"]),
+        "pipe_id": str(meta["pipe_id"]),
+        "leak_type": str(meta["leak_type"]),
+        "pre": str(meta["pre"]),
+        "growth": str(meta["growth"]),
+        "post": str(meta["post"]),
+        "duration": str(meta["duration"]),
+        "tier": int(meta["tier"]),
+        "leak_diameter_m": None if meta.get("leak_diameter_m") is None else float(meta["leak_diameter_m"]),
+        "replicate_idx": int(meta["replicate_idx"]),
+        "baseline_scenario_id": str(baseline["scenario_id"]),
+        "leak_scenario_id": str(leak["scenario_id"]),
+        "h5_path": shard_relpath,
+        "h5_group_index": int(h5_group_index),
+    }
+
+
+def pack_group_to_hdf5(*, out_root: Path, group_write_index: int, groups_per_shard: int, ok_group: Dict[str, Any]) -> Dict[str, Any]:
+    shard_idx = int(group_write_index) // int(groups_per_shard)
+    shard_relpath = f"shard_{shard_idx:05d}.h5"
+    shard_path = out_root / shard_relpath
+
+    baseline = ok_group["baseline"]
+    leak = ok_group["leak"]
+    group_uid = str(ok_group["group_meta"]["group_uid"])
+    group_meta_json = json.dumps(ok_group["group_meta"], ensure_ascii=False)
+
+    baseline_sensors = read_timeseries_entry(baseline["sensors_csv"], baseline.get("meta_json"))
+    baseline_sensors_gt = read_timeseries_entry(baseline["sensors_gt_csv"], None)
+    leak_sensors = read_timeseries_entry(leak["sensors_csv"], leak.get("meta_json"))
+    leak_sensors_gt = read_timeseries_entry(leak["sensors_gt_csv"], None)
+    leak_flow = read_timeseries_entry(leak["leak_flow_m3h_csv"], None) if leak.get("leak_flow_m3h_csv") else None
+
+    with h5py.File(str(shard_path), mode="a") as h5:
+        h5.attrs.setdefault("format", "flat_group_hdf5_v1")
+        local_idx = int(h5["group_uid"].shape[0]) if "group_uid" in h5 else 0
+
+        _append_str(h5, "group_uid", group_uid)
+        _append_str(h5, "group_meta_json", group_meta_json)
+        _append_str(h5, "baseline_scenario_id", str(baseline["scenario_id"]))
+        _append_str(h5, "leak_scenario_id", str(leak["scenario_id"]))
+
+        append_timeseries_to_h5(h5, "baseline_sensors", baseline_sensors)
+        append_timeseries_to_h5(h5, "baseline_sensors_gt", baseline_sensors_gt)
+        append_timeseries_to_h5(h5, "leak_sensors", leak_sensors)
+        append_timeseries_to_h5(h5, "leak_sensors_gt", leak_sensors_gt)
+        append_timeseries_to_h5(h5, "leak_flow_m3h", leak_flow)
+
+    return build_group_manifest_entry(ok_group=ok_group, shard_relpath=shard_relpath, h5_group_index=local_idx)
+
+
 def run_one_group(task: Dict) -> Dict:
     cfg = _load_worker_cfg(config_path=task["config_path"], output_root=task.get("output_root"), warmup_days=int(task["warmup_days"]))
-    ok_entries: List[Dict] = []
+    produced: Dict[str, Dict[str, Any]] = {}
     failed_entries: List[Dict] = []
     for job in task["jobs"]:
         scen = job["scenario"]
-        meta = job["meta"]
+        kind = str(job["kind"])
         try:
             res = _run_scenario_in_worker(
                 cfg=cfg,
@@ -99,34 +455,43 @@ def run_one_group(task: Dict) -> Dict:
                 ramp_update_minutes=int(task["ramp_update_minutes"]),
                 ramp_shape=str(task["ramp_shape"]),
             )
-            ok_entries.append(
-                {
-                    "scenario_id": scen.scenario_id,
-                    "status": "ok",
-                    "scenario_dir": res.get("scenario_dir"),
-                    "sensors_csv": res.get("sensors_path"),
-                    "sensors_gt_csv": res.get("sensors_gt_path"),
-                    "leak_flow_m3h_csv": res.get("leak_path"),
-                    "meta_json": res.get("meta_path"),
-                    "scenario_seed": int(task["group_seed"]),
-                    **meta,
-                }
-            )
+            produced[kind] = {
+                "scenario_id": scen.scenario_id,
+                "scenario_dir": res.get("scenario_dir"),
+                "sensors_csv": res.get("sensors_path"),
+                "sensors_gt_csv": res.get("sensors_gt_path"),
+                "leak_flow_m3h_csv": res.get("leak_path"),
+                "meta_json": res.get("meta_path"),
+                "scenario_seed": int(task["group_seed"]),
+                "kind": kind,
+            }
         except Exception as e:
-            failed_entries.append(
-                {
-                    "group_id": int(task["group_id"]),
-                    "scenario_id": scen.scenario_id,
-                    "error": repr(e),
-                }
-            )
+            failed_entries.append({
+                "group_id": int(task["group_id"]),
+                "group_uid": str(task["group_uid"]),
+                "scenario_id": scen.scenario_id,
+                "error": repr(e),
+            })
             if not bool(task["continue_on_error"]):
                 raise
 
+    ok_group = None
+    if not failed_entries and {"baseline", "leak"}.issubset(set(produced.keys())):
+        ok_group = {
+            "group_id": int(task["group_id"]),
+            "group_uid": str(task["group_uid"]),
+            "group_seed": int(task["group_seed"]),
+            "group_meta": dict(task["group_meta"]),
+            "baseline": produced["baseline"],
+            "leak": produced["leak"],
+        }
+
     return {
         "group_id": int(task["group_id"]),
-        "ok_entries": ok_entries,
+        "group_uid": str(task["group_uid"]),
+        "ok_group": ok_group,
         "failed_entries": failed_entries,
+        "partial_results": produced,
     }
 
 
@@ -162,6 +527,10 @@ def main():
     # parallelism
     ap.add_argument("--num_workers", type=int, default=max(1, min(8, os.cpu_count() or 1)), help="number of worker processes")
 
+    # storage
+    ap.add_argument("--groups_per_shard", type=int, default=4096, help="number of baseline/leak groups per HDF5 shard")
+    ap.add_argument("--keep_raw_dirs", action="store_true", default=False, help="keep raw scenario directories after packing to HDF5")
+
     # io behavior
     ap.add_argument("--overwrite", action="store_true", default=False)
     ap.add_argument("--continue_on_error", action="store_true", default=True)
@@ -184,6 +553,8 @@ def main():
     out_root = Path(cfg.paths.output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     manifest_path = out_root / "manifest.jsonl"
+    raw_root = out_root / "_raw_tmp"
+    raw_root.mkdir(parents=True, exist_ok=True)
 
     pipe_ids_all = load_all_pipe_ids(cfg.paths.inp_path)
     pipe_ids = pick_pipes(pipe_ids_all, args.pipe_sample_ratio, args.max_pipes, rng)
@@ -214,8 +585,13 @@ def main():
         sid = 0
         if manifest_path.exists():
             manifest_path.unlink()
+        for p in out_root.iterdir():
+            if p.is_file() and p.suffix == ".h5":
+                p.unlink()
+        ensure_removed(raw_root)
+        raw_root.mkdir(parents=True, exist_ok=True)
     else:
-        sid = find_next_sid(out_root, manifest_path)
+        sid = find_next_sid(raw_root, manifest_path)
         if sid > 0:
             print(f"[INFO] append mode: found existing max sid={sid:06d}; new scenarios start from {(sid+1):06d}")
 
@@ -272,61 +648,42 @@ def main():
                 step_min=step_min,
             )
 
+            group_uid = sanitize_id(f"group_{group_id:06d}_{pipe_id}_rep{rep}")
+            common_meta = {
+                "group_uid": group_uid,
+                "group_id": group_id,
+                "group_seed": group_seed,
+                "pipe_id": pipe_id,
+                "leak_type": "abrupt",
+                "pre": str(pre),
+                "growth": "0s",
+                "post": str(post),
+                "duration": str(duration),
+                "tier": tier_idx,
+                "leak_diameter_m": leak_d,
+                "replicate_idx": rep,
+            }
+
             jobs: List[Dict] = []
-            for scen, meta in [
-                (
-                    scen_base,
-                    {
-                        "kind": "baseline",
-                        "group_id": group_id,
-                        "group_seed": group_seed,
-                        "paired_scenario_id": leak_id,
-                        "pipe_id": pipe_id,
-                        "leak_type": None,
-                        "pre": str(pre),
-                        "growth": "0s",
-                        "post": str(post),
-                        "duration": str(duration),
-                        "tier": tier_idx,
-                        "leak_diameter_m": None,
-                        "replicate_idx": rep,
-                    },
-                ),
-                (
-                    scen_leak,
-                    {
-                        "kind": "leak",
-                        "group_id": group_id,
-                        "group_seed": group_seed,
-                        "paired_scenario_id": base_id,
-                        "pipe_id": pipe_id,
-                        "leak_type": "abrupt",
-                        "pre": str(pre),
-                        "growth": "0s",
-                        "post": str(post),
-                        "duration": str(duration),
-                        "tier": tier_idx,
-                        "leak_diameter_m": leak_d,
-                        "replicate_idx": rep,
-                    },
-                ),
-            ]:
-                scen_dir = out_root / scen.scenario_id
+            for scen, kind in [(scen_base, "baseline"), (scen_leak, "leak")]:
+                scen_dir = raw_root / scen.scenario_id
                 if scen_dir.exists() and not args.overwrite:
                     skipped += 1
-                    print(f"[INFO] scenario_id {scen.scenario_id} already exists, skipped.")
+                    print(f"[INFO] scenario_id {scen.scenario_id} already exists in raw cache, skipped.")
                     continue
                 if scen_dir.exists() and args.overwrite:
                     ensure_removed(scen_dir)
-                jobs.append({"scenario": scen, "meta": meta})
+                jobs.append({"scenario": scen, "kind": kind})
 
             if jobs:
                 tasks.append(
                     {
                         "group_id": group_id,
+                        "group_uid": group_uid,
                         "group_seed": group_seed,
+                        "group_meta": common_meta,
                         "config_path": str(args.config),
-                        "output_root": str(args.output_root) if args.output_root is not None else None,
+                        "output_root": str(raw_root),
                         "warmup_days": int(args.warmup_days),
                         "ramp_update_minutes": int(args.ramp_update_minutes),
                         "ramp_shape": str(args.ramp_shape),
@@ -339,15 +696,41 @@ def main():
     failed = 0
     t0 = time.time()
     n_task_groups = len(tasks)
+    next_group_write_index = count_existing_groups(manifest_path)
 
     def handle_group_result(group_result: Dict) -> None:
-        nonlocal ok, failed
-        for entry in group_result["ok_entries"]:
-            append_manifest_line(manifest_path, entry)
-            ok += 1
+        nonlocal ok, failed, next_group_write_index
+        ok_group = group_result.get("ok_group")
+        if ok_group is not None:
+            try:
+                entry = pack_group_to_hdf5(
+                    out_root=out_root,
+                    group_write_index=next_group_write_index,
+                    groups_per_shard=int(args.groups_per_shard),
+                    ok_group=ok_group,
+                )
+            except Exception as e:
+                failed += 1
+                print(f"[ERROR] group={group_result['group_id']} pack-to-hdf5 failed: {repr(e)}")
+            else:
+                append_manifest_line(manifest_path, entry)
+                ok += 1
+                next_group_write_index += 1
+            finally:
+                if not bool(args.keep_raw_dirs):
+                    cleanup_group_raw_paths(ok_group)
+
         for entry in group_result["failed_entries"]:
             failed += 1
             print(f"[ERROR] group={entry['group_id']} scenario={entry['scenario_id']} failed: {entry['error']}")
+
+        if not bool(args.keep_raw_dirs):
+            partial = group_result.get("partial_results", {})
+            if group_result.get("ok_group") is None and partial:
+                for info in partial.values():
+                    p = info.get("scenario_dir")
+                    if p:
+                        ensure_removed(Path(p))
 
     if max(1, int(args.num_workers)) == 1:
         for done_groups, task in enumerate(tasks, start=1):
@@ -369,7 +752,7 @@ def main():
                 except Exception as e:
                     task = futures[fut]
                     print(f"[ERROR] group={task['group_id']} failed with unhandled error: {repr(e)}")
-                    failed += len(task["jobs"])
+                    failed += 1
                     if not args.continue_on_error:
                         raise
                 else:
