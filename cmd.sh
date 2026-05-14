@@ -37,33 +37,11 @@
 
 
 
-# python -u scripts/train_detector_v2.py \
-# 	--single_root data/simulate/L-TOWN-A/leakage/single_sc48 \
-#   --double_root data/simulate/L-TOWN-A/leakage/multi_k2_cov12_rep3 \
-#   --triple_root data/simulate/L-TOWN-A/leakage/multi_k3_cov3_rep3 \
-#   --mix_weights 7 3 1 \
-# 	--predictor_ckpt results/L-TOWN-A/predictor_v1.ckpt \
-# 	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
-# 	--residual_sources oracle \
-#   --train_scene_count 12 --val_scene_count 6 --test_scene_count 6 --train_samples_per_scene 60 \
-#   --eval_stride 16 --test_stride 8 \
-#   --pipe_loss_type bce \
-#   --epochs 10 --log_every 400
-
-
-
-echo ===============================pipe_hidden_256,sensor_hidden_256===============================
-python -u scripts/train_detector_v2.py \
-  --single_root data/simulate/L-TOWN-A/leakage/single_sc36 \
-  --double_root data/simulate/L-TOWN-A/leakage/multi_k2_cov12_rep12 \
-  --triple_root data/simulate/L-TOWN-A/leakage/multi_k3_cov3_rep24 \
-  --train_combo_weights 1 2 0 --val_combo_weights 7 3 0 --test_combo_weights 7 3 0 \
-  --train_scene_count 12 12 0 --val_scene_count 6 -1 0 --test_scene_count 6 -1 0 \
-  --train_samples_per_scene 60 \
+python -u scripts/train_detector.py \
+	--data_root data/simulate/L-TOWN-A/leakage/single_sc36 \
+	--predictor_ckpt results/L-TOWN-A/predictor_v1.ckpt \
+	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --train_scene_count 24 --val_scene_count 6 --test_scene_count 6 --train_samples_per_scene 30 \
+	--residual_sources oracle \
   --eval_stride 16 --test_stride 8 \
-  --predictor_ckpt results/L-TOWN-A/predictor_v1.ckpt \
-  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
-  --residual_sources oracle \
-  --pipe_loss_type bce \
-  --dt_pipe_hidden 256 --dt_sensor_hidden 256 \
-  --epochs 8 --seed 42 --log_every 1000
+  --epochs 10 --log_every 500
