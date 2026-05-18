@@ -5,7 +5,7 @@ Key ideas:
 - pipe queries built from static priors + line-graph PE + anchor-distance region encoding
 - topology-biased sensor-to-pipe cross-attention
 - shallow line-graph refinement with TransformerConv
-- outputs: {pipe_logits, det_logit}
+- outputs: {pipe_logits, det_logit, severity_pred}; severity_pred is event-level
 """
 from __future__ import annotations
 from pathlib import Path
@@ -332,6 +332,47 @@ class DetectionHead(nn.Module):
         return self.mlp(torch.cat([mean_pool, max_pool], dim=-1)).squeeze(-1)
 
 
+class EventSeverityHead(nn.Module):
+    """Event-level severity head.
+
+    Inputs:
+      z:                (B, P, D), pipe-level representations
+      pipe_logits:      (B, P), localization logits
+      residual_summary: (B, 4), residual magnitude summary features
+    Output:
+      severity_pred:    (B,), normalized to [0, 1]
+    """
+    def __init__(self, dim: int, hidden_dim: int = 256, dropout: float = 0.1, detach_loc: bool = True) -> None:
+        super().__init__()
+        self.detach_loc = bool(detach_loc)
+        self.res_proj = nn.Sequential(
+            nn.Linear(4, dim),
+            nn.GELU(),
+            # nn.LayerNorm(dim),
+        )
+        self.mlp = nn.Sequential(
+            nn.Linear(dim * 4, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, max(1, hidden_dim // 2)),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(max(1, hidden_dim // 2), 1),
+        )
+
+    def forward(self, z: torch.Tensor, pipe_logits: torch.Tensor, residual_summary: torch.Tensor) -> torch.Tensor:
+        mean_pool = z.mean(dim=1)
+        max_pool = z.amax(dim=1)
+
+        logits = pipe_logits.detach() if self.detach_loc else pipe_logits
+        p_loc = torch.softmax(logits, dim=1)
+        attn_pool = torch.sum(z * p_loc.unsqueeze(-1), dim=1)
+
+        res_emb = self.res_proj(residual_summary)
+        raw = self.mlp(torch.cat([mean_pool, max_pool, attn_pool, res_emb], dim=-1)).squeeze(-1)
+        return torch.sigmoid(raw)
+
+
 class LeakDetector(nn.Module):
     """
     Inputs:
@@ -340,6 +381,7 @@ class LeakDetector(nn.Module):
     Outputs:
       pipe_logits:           (B, P)
       det_logit:             (B,)
+      severity_pred:         (B,), event-level severity normalized to [0, 1]
     """
     def __init__(
         self,
@@ -429,6 +471,7 @@ class LeakDetector(nn.Module):
 
         self.loc_head = ScoreHead(pipe_hidden, hidden_dim=head_hidden, dropout=dropout)
         self.det_head = DetectionHead(pipe_hidden, hidden_dim=head_hidden, dropout=dropout)
+        self.severity_head = EventSeverityHead(pipe_hidden, hidden_dim=head_hidden, dropout=dropout, detach_loc=True)
 
     def _build_anchor_region_encoding(self, inp_path: str | Path, edge_index: torch.Tensor, anchor_k: int) -> torch.Tensor:
         adj = _build_adj_list(self.num_nodes, edge_index)
@@ -513,6 +556,18 @@ class LeakDetector(nn.Module):
             raise ValueError("residual is required when input_mode='residual'")
         return residual.unsqueeze(-1)
 
+    def _make_residual_summary(self, residual: Optional[torch.Tensor], x_sig: torch.Tensor) -> torch.Tensor:
+        """Build lightweight residual magnitude features for event-level severity regression."""
+        B = x_sig.size(0)
+        if residual is None:
+            return x_sig.new_zeros((B, 4))
+        abs_r = residual.abs()
+        global_mean = abs_r.mean(dim=(1, 2))
+        global_max = abs_r.amax(dim=(1, 2))
+        last_mean = abs_r[:, -1, :].mean(dim=1)
+        last_max = abs_r[:, -1, :].amax(dim=1)
+        return torch.stack([global_mean, global_max, last_mean, last_max], dim=-1)
+
     def forward(self, *, residual: torch.Tensor = None, obs: torch.Tensor = None, pred: torch.Tensor = None, tfeat: torch.Tensor = None):
         x_sig = self._make_signal(residual=residual, obs=obs, pred=pred)
         B = x_sig.size(0)
@@ -551,27 +606,37 @@ class LeakDetector(nn.Module):
 
         pipe_logits = self.loc_head(z)
         det_logit = self.det_head(z)
-        return {"pipe_logits": pipe_logits, "det_logit": det_logit}
+        residual_summary = self._make_residual_summary(residual, x_sig)
+        severity_pred = self.severity_head(z, pipe_logits, residual_summary)
+        return {
+            "pipe_logits": pipe_logits,
+            "det_logit": det_logit,
+            "severity_pred": severity_pred,
+        }
 
 
 class LeakDetectorLoss(nn.Module):
     """
     Single-leak training loss for LeakDetector.
     Total loss:
-        loc_weight * CE(pipe_logits, pipe_label) + det_weight * BCE(det_logit, det_target)
+        loc_weight * CE(pipe_logits, pipe_label)
+      + det_weight * BCE(det_logit, det_target)
+      + severity_weight * L1(severity_pred, severity_target)
 
-    `pipe_label == pipe_ignore_index` means the sample has no valid pipe-level localization target.
+    `pipe_label == pipe_ignore_index` means the sample has no valid pipe-level localization/severity target.
     """
     def __init__(
         self,
         det_weight: float = 1.0,
         loc_weight: float = 1.0,
+        severity_weight: float = 0.0,
         pipe_ignore_index: int = -1,
         label_smoothing: float = 0.0,
     ) -> None:
         super().__init__()
         self.det_weight = float(det_weight)
         self.loc_weight = float(loc_weight)
+        self.severity_weight = float(severity_weight)
         self.pipe_ignore_index = int(pipe_ignore_index)
         self.label_smoothing = float(label_smoothing)
 
@@ -600,9 +665,11 @@ class LeakDetectorLoss(nn.Module):
         outputs: Dict[str, torch.Tensor],
         pipe_label: torch.Tensor,
         det_target: Optional[torch.Tensor] = None,
+        severity_target: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         pipe_logits = outputs["pipe_logits"]
         det_logit = outputs.get("det_logit", None)
+        severity_pred = outputs.get("severity_pred", None)
         B, P = pipe_logits.shape
 
         pipe_label = self._normalize_pipe_label(pipe_label, batch_size=B, num_pipes=P).to(pipe_logits.device)
@@ -623,8 +690,26 @@ class LeakDetectorLoss(nn.Module):
         else:
             loss_det = pipe_logits.new_zeros(())
 
+        if severity_target is not None:
+            if severity_pred is None:
+                raise ValueError("severity_target is provided but outputs has no 'severity_pred'")
+            severity_pred = severity_pred.to(device=pipe_logits.device, dtype=pipe_logits.dtype).view(-1)
+            if severity_pred.size(0) != B:
+                raise ValueError(f"severity_pred batch size mismatch: got {severity_pred.size(0)}, expect {B}")
+            severity_target = severity_target.to(device=pipe_logits.device, dtype=pipe_logits.dtype).view(-1)
+            if severity_target.size(0) != B:
+                raise ValueError(f"Batch size mismatch between pipe_logits and severity_target: {B} vs {severity_target.size(0)}")
+            if valid.any():
+                loss_severity = F.l1_loss(severity_pred[valid], severity_target[valid])
+                total = total + self.severity_weight * loss_severity
+            else:
+                loss_severity = pipe_logits.new_zeros(())
+        else:
+            loss_severity = pipe_logits.new_zeros(())
+
         return {
             "loss": total,
             "loss_det": loss_det,
             "loss_loc": loss_loc,
+            "loss_severity": loss_severity,
         }

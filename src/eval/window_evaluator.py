@@ -223,10 +223,6 @@ class DetectorEvaluator:
     """
     Evaluator for single-leak detector validation/testing.
 
-    Expected batch fields:
-      - pipe_label: (B,), single target pipe index; -1 means no localization label.
-      - det_target: optional (B,), binary detection target.
-
     Main localization metrics:
       - leak_ar: average 1-based rank of the true pipe.
       - accuracy@K: fraction of samples whose true pipe is in Top-K predictions.
@@ -234,6 +230,9 @@ class DetectorEvaluator:
       - Success@X: fraction of samples whose Top-1 prediction is within X meters.
 
     Detection metrics are computed from det_logit when available.
+
+    Event-level severity metrics are computed in original m3/h units when outputs include
+    severity_pred and the batch provides severity_flow_m3h plus severity_scale.
     """
 
     def __init__(
@@ -314,6 +313,10 @@ class DetectorEvaluator:
         atd_sum = 0.0
         success_hits = {r: 0 for r in self.success_radii_m}
 
+        severity_n = 0
+        severity_abs_err_sum = 0.0
+        severity_sq_err_sum = 0.0
+
         for batch in loader:
             model_inputs = prepare_inputs_fn(batch, device)
             outputs = detector.forward(**model_inputs)
@@ -326,9 +329,13 @@ class DetectorEvaluator:
                 raise ValueError(f"det_target batch size mismatch: got {det_target.numel()}, expect {B}")
 
             if loss_fn is not None:
-                loss_sum += self._loss_scalar(
-                    loss_fn(outputs, pipe_label=pipe_label, det_target=det_target)
-                ) * B
+                loss_kwargs = {"pipe_label": pipe_label, "det_target": det_target}
+                if "severity_target" in batch:
+                    severity_target = batch["severity_target"]
+                    if not isinstance(severity_target, torch.Tensor):
+                        severity_target = torch.as_tensor(severity_target)
+                    loss_kwargs["severity_target"] = severity_target.to(device=device, dtype=torch.float32).view(-1)
+                loss_sum += self._loss_scalar(loss_fn(outputs, **loss_kwargs)) * B
 
             total_samples += B
 
@@ -349,6 +356,38 @@ class DetectorEvaluator:
             valid_label = pipe_label[valid]
             order = torch.argsort(valid_logits, dim=1, descending=True)
             total_loc_samples += int(valid_label.numel())
+
+            severity_pred = outputs.get("severity_pred", None)
+            if severity_pred is not None and "severity_flow_m3h" in batch and "severity_scale" in batch:
+                severity_pred = severity_pred.to(device=device, dtype=pipe_logits.dtype).view(-1)
+                if severity_pred.numel() != B:
+                    raise ValueError(f"severity_pred batch size mismatch: got {severity_pred.numel()}, expect {B}")
+
+                severity_flow = batch["severity_flow_m3h"]
+                if not isinstance(severity_flow, torch.Tensor):
+                    severity_flow = torch.as_tensor(severity_flow)
+                severity_flow = severity_flow.to(device=device, dtype=pipe_logits.dtype).view(-1)
+                if severity_flow.numel() != B:
+                    raise ValueError(f"severity_flow_m3h batch size mismatch: got {severity_flow.numel()}, expect {B}")
+
+                severity_scale = batch["severity_scale"]
+                if not isinstance(severity_scale, torch.Tensor):
+                    severity_scale = torch.as_tensor(severity_scale)
+                severity_scale = severity_scale.to(device=device, dtype=pipe_logits.dtype).view(-1)
+                if severity_scale.numel() == 1:
+                    severity_scale = severity_scale.expand(B)
+                if severity_scale.numel() != B:
+                    raise ValueError(f"severity_scale batch size mismatch: got {severity_scale.numel()}, expect {B}")
+
+                valid_severity_pred = severity_pred[valid]
+                valid_flow = severity_flow[valid]
+                valid_scale = severity_scale[valid]
+                pred_m3h = valid_severity_pred * valid_scale
+
+                err = pred_m3h - valid_flow
+                severity_n += int(valid_label.numel())
+                severity_abs_err_sum += float(err.abs().sum().item())
+                severity_sq_err_sum += float((err * err).sum().item())
 
             for i in range(valid_label.numel()):
                 yi = int(valid_label[i].item())
@@ -392,6 +431,14 @@ class DetectorEvaluator:
             for r in self.success_radii_m:
                 metrics[f"success_at_{int(r)}"] = float("nan")
 
+        metrics["num_severity_samples"] = int(severity_n)
+        if severity_n > 0:
+            metrics["severity_mae_m3h"] = self._safe_div(severity_abs_err_sum, severity_n)
+            metrics["severity_rmse_m3h"] = math.sqrt(self._safe_div(severity_sq_err_sum, severity_n))
+        else:
+            metrics["severity_mae_m3h"] = float("nan")
+            metrics["severity_rmse_m3h"] = float("nan")
+
         return metrics
 
     def format_brief(self, tag: str, metrics: Dict[str, Any]) -> str:
@@ -405,6 +452,9 @@ class DetectorEvaluator:
         for r in self.success_radii_m:
             key = f"success_at_{int(r)}"
             parts.append(f"{key}={metrics.get(key, float('nan')):.4f}")
+        if "severity_mae_m3h" in metrics:
+            parts.append(f"sev_mae={metrics.get('severity_mae_m3h', float('nan')):.3f}")
+            parts.append(f"sev_rmse={metrics.get('severity_rmse_m3h', float('nan')):.3f}")
         parts.append(f"det_f1={metrics.get('det_f1', float('nan')):.4f}")
         parts.append(f"det_precision={metrics.get('det_precision', float('nan')):.4f}")
         parts.append(f"det_recall={metrics.get('det_recall', float('nan')):.4f}")

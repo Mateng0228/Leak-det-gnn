@@ -336,7 +336,8 @@ def make_prepare_inputs_fn(
 def metric_better(new_v: float, best_v: Optional[float], metric_name: str) -> bool:
     if best_v is None:
         return True
-    if metric_name.lower() in {"loss", "atd"}:
+    name = metric_name.lower()
+    if name in {"loss", "atd"} or "mae" in name or "rmse" in name:
         return float(new_v) < float(best_v)
     return float(new_v) > float(best_v)
 
@@ -374,6 +375,9 @@ def train_one_epoch(
         time_seg = batch["time_seg"].to(device)
         pipe_label = torch.as_tensor(batch["pipe_label"], dtype=torch.long, device=device)
         det_target = torch.as_tensor(batch.get("det_target", torch.ones_like(pipe_label, dtype=torch.float32)), dtype=torch.float32, device=device)
+        severity_target = batch.get("severity_target", None)
+        if severity_target is not None:
+            severity_target = torch.as_tensor(severity_target, dtype=torch.float32, device=device)
 
         detector_inputs = prepare_detector_inputs(
             detector=detector,
@@ -389,7 +393,7 @@ def train_one_epoch(
             device=device,
         )
         out = detector.forward(**detector_inputs)
-        loss_dict = loss_fn(out, pipe_label=pipe_label, det_target=det_target)
+        loss_dict = loss_fn(out, pipe_label=pipe_label, det_target=det_target, severity_target=severity_target)
         loss = loss_dict["loss"]
 
         optimizer.zero_grad(set_to_none=True)
@@ -404,7 +408,8 @@ def train_one_epoch(
         if (not quiet) and (it % log_every == 0):
             print(
                 f"{now()} [{residual_source}] train iter={it} "
-                f"loss={loss.item():.4f} loc={loss_dict['loss_loc'].item():.4f} det={loss_dict['loss_det'].item():.4f}"
+                f"loss={loss.item():.4f} loc={loss_dict['loss_loc'].item():.4f} "
+                f"det={loss_dict['loss_det'].item():.4f} sev={loss_dict['loss_severity'].item():.4f}"
             )
 
     return float(total_loss / max(total_n, 1))
@@ -424,6 +429,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--test_scene_count", type=int, default=6, help="number of test scenes per pipe")
     ap.add_argument("--leak_samples_per_scene", type=int, default=30, help="number of leak windows randomly sampled per scene in training mode")
     ap.add_argument("--noleak_samples_per_scene", type=int, default=0, help="number of pre-onset no-leak windows randomly sampled per scene in training mode")
+    ap.add_argument("--severity_scale", type=float, default=32.0, help="m3/h scale used to normalize severity targets")
 
     ap.add_argument("--predictor_ckpt", type=str, required=True, help="predictor ckpt used for stats and predictor residual")
     ap.add_argument("--inp_path", type=str, required=True, help="EPANET inp path")
@@ -460,12 +466,22 @@ def build_argparser() -> argparse.ArgumentParser:
     # loss
     ap.add_argument("--det_weight", type=float, default=1.0)
     ap.add_argument("--loc_weight", type=float, default=1.0)
+    ap.add_argument("--severity_weight", type=float, default=1.0)
     ap.add_argument("--pipe_ignore_index", type=int, default=-1)
     ap.add_argument("--label_smoothing", type=float, default=0.0)
 
     # eval metrics
-    ap.add_argument("--select_metric", type=str, default="success_at_300", choices=["loss", "det_f1", "accuracy_1", "accuracy_5", "accuracy_10", "accuracy_20", "success_at_50", "success_at_100", "success_at_300", "ATD"])
-    ap.add_argument("--topk_values", type=str, default="1,5,20")
+    ap.add_argument(
+        "--select_metric",
+        type=str,
+        default="success_at_300",
+        choices=[
+            "loss", "det_f1", "accuracy_1", "accuracy_5", "accuracy_10", "accuracy_20",
+            "success_at_50", "success_at_100", "success_at_300", "ATD",
+            "severity_mae_m3h", "severity_rmse_m3h",
+        ],
+    )
+    ap.add_argument("--topk_values", type=str, default="1,10,20")
     ap.add_argument("--success_radii_m", type=str, default="100,300")
     ap.add_argument("--det_threshold", type=float, default=0.5)
 
@@ -498,6 +514,7 @@ def main() -> None:
         print(f"{now()} data_root={args.data_root}")
         print(f"{now()} scene_count_per_pipe train={args.train_scene_count} val={args.val_scene_count} test={args.test_scene_count}")
         print(f"{now()} samples_per_scene leak={args.leak_samples_per_scene} noleak={args.noleak_samples_per_scene}")
+        print(f"{now()} severity_scale={args.severity_scale} severity_weight={args.severity_weight}")
 
     predictor, predictor_ckpt = load_predictor(args.predictor_ckpt, device)
     sensor_ids: List[str] = list(predictor_ckpt["sensor_ids"])
@@ -558,6 +575,7 @@ def main() -> None:
         l_det_steps=args.l_det,
         leak_samples_per_scene=args.leak_samples_per_scene,
         noleak_samples_per_scene=args.noleak_samples_per_scene,
+        severity_scale=args.severity_scale,
         eval_source=args.eval_source,
         eval_stride=args.eval_stride,
         seed=args.seed,
@@ -568,6 +586,7 @@ def main() -> None:
         train_mode=False,
         l_pred_steps=args.l_pred,
         l_det_steps=args.l_det,
+        severity_scale=args.severity_scale,
         eval_source=args.eval_source,
         eval_stride=args.eval_stride,
         seed=args.seed + 1,
@@ -578,6 +597,7 @@ def main() -> None:
         train_mode=False,
         l_pred_steps=args.l_pred,
         l_det_steps=args.l_det,
+        severity_scale=args.severity_scale,
         eval_source=args.test_source,
         eval_stride=args.test_stride,
         seed=args.seed + 2,
@@ -608,6 +628,7 @@ def main() -> None:
     loss_fn = LeakDetectorLoss(
         det_weight=args.det_weight,
         loc_weight=args.loc_weight,
+        severity_weight=args.severity_weight,
         pipe_ignore_index=args.pipe_ignore_index,
         label_smoothing=args.label_smoothing,
     )
