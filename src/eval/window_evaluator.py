@@ -406,5 +406,8 @@ class DetectorEvaluator:
             key = f"success_at_{int(r)}"
             parts.append(f"{key}={metrics.get(key, float('nan')):.4f}")
         parts.append(f"det_f1={metrics.get('det_f1', float('nan')):.4f}")
-        parts.append(f"n={int(metrics.get('num_loc_samples', 0))}")
+        parts.append(f"det_precision={metrics.get('det_precision', float('nan')):.4f}")
+        parts.append(f"det_recall={metrics.get('det_recall', float('nan')):.4f}")
+        parts.append(f"det_n={int(metrics.get('num_samples', 0)) - int(metrics.get('num_loc_samples', 0))}")
+        parts.append(f"loc_n={int(metrics.get('num_loc_samples', 0))}")
         return " ".join(parts)

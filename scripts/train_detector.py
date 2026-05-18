@@ -18,7 +18,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from src.datasets import SensorStandardizer, LeakScenarioCorpus, LeakWindowDataset
 from src.models.predictor import NormalPredictorTCN, NormalPredictorGRU
 from src.models.detector import LeakDetector, LeakDetectorLoss
-from src.eval.window_evaluator import PipeDistanceOracle
+from src.eval.window_evaluator import PipeDistanceOracle, DetectorEvaluator
 
 
 # -----------------------------------------------------------------------------
@@ -304,164 +304,33 @@ def summarize_rows(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 # -----------------------------------------------------------------------------
-# Metrics / evaluator
+# Evaluator helpers
 # -----------------------------------------------------------------------------
 
-def _as_numpy_matrix(x: Any) -> Optional[np.ndarray]:
-    if x is None:
-        return None
-    if isinstance(x, torch.Tensor):
-        return x.detach().cpu().numpy()
-    try:
-        return np.asarray(x)
-    except Exception:
-        return None
-
-
-def pipe_distance_m(oracle: PipeDistanceOracle, a: int, b: int) -> float:
-    """Best-effort adapter for PipeDistanceOracle variants."""
-    a = int(a)
-    b = int(b)
-    for name in (
-        "pipe_dist_matrix",
-        "pipe_distance_matrix",
-        "dist_matrix",
-        "distance_matrix",
-        "D",
-    ):
-        mat = _as_numpy_matrix(getattr(oracle, name, None))
-        if mat is not None and mat.ndim == 2 and a < mat.shape[0] and b < mat.shape[1]:
-            return float(mat[a, b])
-
-    for name in ("distance", "get_distance", "pipe_distance", "dist"):
-        fn = getattr(oracle, name, None)
-        if callable(fn):
-            try:
-                return float(fn(a, b))
-            except TypeError:
-                try:
-                    return float(fn(pipe_a=a, pipe_b=b))
-                except Exception:
-                    pass
-            except Exception:
-                pass
-
-    return float("nan")
-
-
-def evaluate_detector(
-    detector: LeakDetector,
-    loader: Iterable[Dict[str, Any]],
-    device: torch.device,
+def make_prepare_inputs_fn(
     *,
+    detector: LeakDetector,
     residual_source: str,
     predictor: Optional[nn.Module],
     l_pred: int,
     l_det: int,
-    oracle: PipeDistanceOracle,
-    loss_fn: Optional[LeakDetectorLoss],
-    topk_values: Sequence[int],
-    success_radii_m: Sequence[float],
-    det_threshold: float = 0.5,
-) -> Dict[str, Any]:
-    detector.eval()
+):
+    def _prepare_inputs(batch: Dict[str, Any], device: torch.device) -> Dict[str, torch.Tensor]:
+        return prepare_detector_inputs(
+            detector=detector,
+            residual_source=residual_source,
+            predictor=predictor,
+            leak_noisy_seg=batch["leak_noisy_seg"].to(device),
+            baseline_noisy_seg=batch["baseline_noisy_seg"].to(device),
+            leak_gt_seg=batch["leak_gt_seg"].to(device),
+            baseline_gt_seg=batch["baseline_gt_seg"].to(device),
+            time_seg=batch["time_seg"].to(device),
+            l_pred=l_pred,
+            l_det=l_det,
+            device=device,
+        )
 
-    topk_values = sorted({int(k) for k in topk_values if int(k) > 0})
-    max_k = max(topk_values) if topk_values else 1
-    success_radii_m = [float(r) for r in success_radii_m]
-
-    total_n = 0
-    total_loss = 0.0
-    total_loss_n = 0
-    topk_hit = {k: 0 for k in topk_values}
-    distances: List[float] = []
-    success_hit = {float(r): 0 for r in success_radii_m}
-    det_tp = det_fp = det_fn = det_tn = 0
-
-    with torch.no_grad():
-        for batch in loader:
-            leak_noisy_seg = batch["leak_noisy_seg"].to(device)
-            baseline_noisy_seg = batch["baseline_noisy_seg"].to(device)
-            leak_gt_seg = batch["leak_gt_seg"].to(device)
-            baseline_gt_seg = batch["baseline_gt_seg"].to(device)
-            time_seg = batch["time_seg"].to(device)
-            pipe_label = torch.as_tensor(batch["pipe_label"], dtype=torch.long, device=device)
-            det_target = torch.as_tensor(batch.get("det_target", torch.ones_like(pipe_label, dtype=torch.float32)), dtype=torch.float32, device=device)
-
-            detector_inputs = prepare_detector_inputs(
-                detector=detector,
-                residual_source=residual_source,
-                predictor=predictor,
-                leak_noisy_seg=leak_noisy_seg,
-                baseline_noisy_seg=baseline_noisy_seg,
-                leak_gt_seg=leak_gt_seg,
-                baseline_gt_seg=baseline_gt_seg,
-                time_seg=time_seg,
-                l_pred=l_pred,
-                l_det=l_det,
-                device=device,
-            )
-            out = detector.forward(**detector_inputs)
-            pipe_logits = out["pipe_logits"]
-            bsz = int(pipe_logits.size(0))
-
-            if loss_fn is not None:
-                loss_dict = loss_fn(out, pipe_label=pipe_label, det_target=det_target)
-                total_loss += float(loss_dict["loss"].item()) * bsz
-                total_loss_n += bsz
-
-            kk = min(max_k, int(pipe_logits.size(1)))
-            pred_topk = torch.topk(pipe_logits, k=kk, dim=1).indices
-            valid = pipe_label >= 0
-            for k in topk_values:
-                k_eff = min(k, kk)
-                hit = (pred_topk[:, :k_eff] == pipe_label[:, None]).any(dim=1) & valid
-                topk_hit[k] += int(hit.sum().item())
-
-            top1 = pred_topk[:, 0].detach().cpu().numpy().astype(np.int64)
-            true = pipe_label.detach().cpu().numpy().astype(np.int64)
-            for pred_idx, true_idx in zip(top1.tolist(), true.tolist()):
-                if int(true_idx) < 0:
-                    continue
-                d = pipe_distance_m(oracle, int(pred_idx), int(true_idx))
-                distances.append(d)
-                for r in success_radii_m:
-                    if np.isfinite(d) and d <= float(r):
-                        success_hit[float(r)] += 1
-
-            if "det_logit" in out:
-                det_pred = (torch.sigmoid(out["det_logit"]) >= float(det_threshold)).long()
-                det_true = (det_target >= 0.5).long()
-                det_tp += int(((det_pred == 1) & (det_true == 1)).sum().item())
-                det_fp += int(((det_pred == 1) & (det_true == 0)).sum().item())
-                det_fn += int(((det_pred == 0) & (det_true == 1)).sum().item())
-                det_tn += int(((det_pred == 0) & (det_true == 0)).sum().item())
-
-            total_n += bsz
-
-    metrics: Dict[str, Any] = {"num_samples": int(total_n)}
-    if total_loss_n > 0:
-        metrics["loss"] = float(total_loss / total_loss_n)
-    for k in topk_values:
-        metrics[f"accuracy_{k}"] = float(topk_hit[k] / max(total_n, 1))
-
-    finite_dist = [float(d) for d in distances if np.isfinite(d)]
-    metrics["ATD"] = float(np.mean(finite_dist)) if finite_dist else float("nan")
-    for r in success_radii_m:
-        metrics[f"success_at_{int(r)}"] = float(success_hit[float(r)] / max(len(distances), 1))
-
-    det_precision = det_tp / max(det_tp + det_fp, 1)
-    det_recall = det_tp / max(det_tp + det_fn, 1)
-    det_f1 = 2.0 * det_precision * det_recall / max(det_precision + det_recall, 1e-12)
-    det_acc = (det_tp + det_tn) / max(det_tp + det_fp + det_fn + det_tn, 1)
-    metrics.update({
-        "det_precision": float(det_precision),
-        "det_recall": float(det_recall),
-        "det_f1": float(det_f1),
-        "det_acc": float(det_acc),
-        "det_confusion": {"tp": int(det_tp), "fp": int(det_fp), "fn": int(det_fn), "tn": int(det_tn)},
-    })
-    return metrics
+    return _prepare_inputs
 
 
 def metric_better(new_v: float, best_v: Optional[float], metric_name: str) -> bool:
@@ -470,27 +339,6 @@ def metric_better(new_v: float, best_v: Optional[float], metric_name: str) -> bo
     if metric_name.lower() in {"loss", "atd"}:
         return float(new_v) < float(best_v)
     return float(new_v) > float(best_v)
-
-
-def format_metrics(tag: str, metrics: Dict[str, Any], success_radii_m: Sequence[float], topk_values: Sequence[int]) -> str:
-    parts = [f"{tag}:"]
-    if "loss" in metrics:
-        parts.append(f"loss={metrics['loss']:.4f}")
-    for k in topk_values:
-        key = f"accuracy_{int(k)}"
-        if key in metrics:
-            parts.append(f"{key}={metrics[key]:.4f}")
-    if "ATD" in metrics:
-        parts.append(f"ATD={metrics['ATD']:.4f}")
-    for r in success_radii_m:
-        key = f"success_at_{int(r)}"
-        if key in metrics:
-            parts.append(f"{key}={metrics[key]:.4f}")
-    if "det_f1" in metrics:
-        parts.append(f"det_f1={metrics['det_f1']:.4f}")
-    if "num_samples" in metrics:
-        parts.append(f"n={int(metrics['num_samples'])}")
-    return " ".join(parts)
 
 
 # -----------------------------------------------------------------------------
@@ -574,7 +422,8 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--train_scene_count", type=int, default=12, help="number of training scenes per pipe")
     ap.add_argument("--val_scene_count", type=int, default=6, help="number of validation scenes per pipe")
     ap.add_argument("--test_scene_count", type=int, default=6, help="number of test scenes per pipe")
-    ap.add_argument("--train_samples_per_scene", type=int, default=30)
+    ap.add_argument("--leak_samples_per_scene", type=int, default=30, help="number of leak windows randomly sampled per scene in training mode")
+    ap.add_argument("--noleak_samples_per_scene", type=int, default=0, help="number of pre-onset no-leak windows randomly sampled per scene in training mode")
 
     ap.add_argument("--predictor_ckpt", type=str, required=True, help="predictor ckpt used for stats and predictor residual")
     ap.add_argument("--inp_path", type=str, required=True, help="EPANET inp path")
@@ -609,7 +458,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--dt_triple_channel_scales", type=str, default=None)
 
     # loss
-    ap.add_argument("--det_weight", type=float, default=0.0)
+    ap.add_argument("--det_weight", type=float, default=1.0)
     ap.add_argument("--loc_weight", type=float, default=1.0)
     ap.add_argument("--pipe_ignore_index", type=int, default=-1)
     ap.add_argument("--label_smoothing", type=float, default=0.0)
@@ -617,7 +466,7 @@ def build_argparser() -> argparse.ArgumentParser:
     # eval metrics
     ap.add_argument("--select_metric", type=str, default="success_at_300", choices=["loss", "det_f1", "accuracy_1", "accuracy_5", "accuracy_10", "accuracy_20", "success_at_50", "success_at_100", "success_at_300", "ATD"])
     ap.add_argument("--topk_values", type=str, default="1,5,20")
-    ap.add_argument("--success_radii_m", type=str, default="50,100,300")
+    ap.add_argument("--success_radii_m", type=str, default="100,300")
     ap.add_argument("--det_threshold", type=float, default=0.5)
 
     ap.add_argument("--seed", type=int, default=42)
@@ -648,6 +497,7 @@ def main() -> None:
         print(f"{now()} device={device} seed={args.seed}")
         print(f"{now()} data_root={args.data_root}")
         print(f"{now()} scene_count_per_pipe train={args.train_scene_count} val={args.val_scene_count} test={args.test_scene_count}")
+        print(f"{now()} samples_per_scene leak={args.leak_samples_per_scene} noleak={args.noleak_samples_per_scene}")
 
     predictor, predictor_ckpt = load_predictor(args.predictor_ckpt, device)
     sensor_ids: List[str] = list(predictor_ckpt["sensor_ids"])
@@ -706,7 +556,8 @@ def main() -> None:
         train_mode=True,
         l_pred_steps=args.l_pred,
         l_det_steps=args.l_det,
-        train_samples_per_scene=args.train_samples_per_scene,
+        leak_samples_per_scene=args.leak_samples_per_scene,
+        noleak_samples_per_scene=args.noleak_samples_per_scene,
         eval_source=args.eval_source,
         eval_stride=args.eval_stride,
         seed=args.seed,
@@ -717,7 +568,6 @@ def main() -> None:
         train_mode=False,
         l_pred_steps=args.l_pred,
         l_det_steps=args.l_det,
-        train_samples_per_scene=args.train_samples_per_scene,
         eval_source=args.eval_source,
         eval_stride=args.eval_stride,
         seed=args.seed + 1,
@@ -728,7 +578,6 @@ def main() -> None:
         train_mode=False,
         l_pred_steps=args.l_pred,
         l_det_steps=args.l_det,
-        train_samples_per_scene=args.train_samples_per_scene,
         eval_source=args.test_source,
         eval_stride=args.test_stride,
         seed=args.seed + 2,
@@ -765,6 +614,13 @@ def main() -> None:
 
     topk_values = [int(x.strip()) for x in args.topk_values.split(",") if x.strip()]
     success_radii_m = [float(x.strip()) for x in args.success_radii_m.split(",") if x.strip()]
+    evaluator = DetectorEvaluator(
+        oracle=oracle,
+        topk_values=topk_values,
+        success_radii_m=success_radii_m,
+        det_threshold=args.det_threshold,
+        pipe_ignore_index=args.pipe_ignore_index,
+    )
 
     summary: Dict[str, Any] = {
         "args": vars(args),
@@ -779,9 +635,16 @@ def main() -> None:
 
     for residual_source in args.residual_sources:
         if not args.quiet:
-            print(f"\n{now()} ===== residual_source={residual_source} =====")
+            print(f"{now()} ===== residual_source={residual_source} =====")
 
         predictor_used = predictor if residual_source == "predictor" else None
+        prepare_inputs_fn = make_prepare_inputs_fn(
+            detector=detector,
+            residual_source=residual_source,
+            predictor=predictor_used,
+            l_pred=args.l_pred,
+            l_det=args.l_det,
+        )
         best_metric: Optional[float] = None
         best_epoch = -1
         best_path = out_dir / f"best_{residual_source}.ckpt"
@@ -811,26 +674,15 @@ def main() -> None:
                 log_every=args.log_every,
                 quiet=args.quiet,
             )
-            val_metrics = evaluate_detector(
-                detector,
-                val_loader,
-                device,
-                residual_source=residual_source,
-                predictor=predictor_used,
-                l_pred=args.l_pred,
-                l_det=args.l_det,
-                oracle=oracle,
-                loss_fn=loss_fn,
-                topk_values=topk_values,
-                success_radii_m=success_radii_m,
-                det_threshold=args.det_threshold,
-            )
+            val_metrics = evaluator.evaluate(detector, val_loader, device, prepare_inputs_fn=prepare_inputs_fn, loss_fn=loss_fn)
+            if args.select_metric not in val_metrics:
+                raise KeyError(f"select_metric={args.select_metric!r} not found in validation metrics. Available keys: {sorted(val_metrics.keys())}")
             sel_v = float(val_metrics[args.select_metric])
             epoch_logs.append({"epoch": epoch, "train_loss": train_loss, **val_metrics})
             if not args.quiet:
                 print(
                     f"{now()} [{residual_source}] VAL "
-                    f"{format_metrics(f'epoch={epoch:03d}', val_metrics, success_radii_m, topk_values)} "
+                    f"{evaluator.format_brief(f'epoch={epoch:03d}', val_metrics)} "
                     f"train_loss={train_loss:.4f} sel({args.select_metric})={sel_v:.4f}"
                 )
             if metric_better(sel_v, best_metric, args.select_metric):
@@ -863,21 +715,14 @@ def main() -> None:
         )
         best_ckpt = torch.load(best_path, map_location=device, weights_only=False)
         detector.load_state_dict(best_ckpt["model_state"])
-        test_metrics = evaluate_detector(
+        test_metrics = evaluator.evaluate(
             detector,
             test_loader,
             device,
-            residual_source=residual_source,
-            predictor=predictor_used,
-            l_pred=args.l_pred,
-            l_det=args.l_det,
-            oracle=oracle,
+            prepare_inputs_fn=prepare_inputs_fn,
             loss_fn=loss_fn,
-            topk_values=topk_values,
-            success_radii_m=success_radii_m,
-            det_threshold=args.det_threshold,
         )
-        print(format_metrics(f"{residual_source} - TEST", test_metrics, success_radii_m, topk_values))
+        print(evaluator.format_brief(f"{residual_source} - TEST", test_metrics))
 
         summary["results"][residual_source] = {
             "best_epoch": best_epoch,

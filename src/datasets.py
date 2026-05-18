@@ -449,7 +449,7 @@ class LeakScenarioCorpus:
 # Window dataset
 # -----------------------------------------------------------------------------
 class LeakWindowDataset(Dataset):
-    """Window-level dataset for single-leak localization over active leak windows."""
+    """Window-level dataset for single-leak detection and localization."""
 
     def __init__(
         self,
@@ -459,7 +459,8 @@ class LeakWindowDataset(Dataset):
         l_pred_steps: int = 36,
         l_det_steps: int = 36,
         train_mode: bool = True,
-        train_samples_per_scene: int = 1,
+        leak_samples_per_scene: int = 1,
+        noleak_samples_per_scene: int = 0,
         eval_source: str = "all",
         eval_stride: int = 1,
         seed: int = 42,
@@ -470,9 +471,14 @@ class LeakWindowDataset(Dataset):
         self.l_det = int(l_det_steps)
         self.seg_len = self.l_pred + self.l_det
         self.train_mode = bool(train_mode)
-        self.train_samples_per_scene = int(train_samples_per_scene)
-        if self.train_samples_per_scene <= 0:
-            raise ValueError("train_samples_per_scene must be > 0")
+        self.leak_samples_per_scene = int(leak_samples_per_scene)
+        self.noleak_samples_per_scene = int(noleak_samples_per_scene)
+        if self.leak_samples_per_scene < 0:
+            raise ValueError("leak_samples_per_scene must be >= 0")
+        if self.noleak_samples_per_scene < 0:
+            raise ValueError("noleak_samples_per_scene must be >= 0")
+        if self.train_mode and (self.leak_samples_per_scene + self.noleak_samples_per_scene) <= 0:
+            raise ValueError("At least one training sample per scene is required")
         self.eval_source = str(eval_source).lower()
         if self.eval_source not in {"all", "early", "late"}:
             raise ValueError(f"Unknown eval_source={self.eval_source}")
@@ -485,6 +491,7 @@ class LeakWindowDataset(Dataset):
         self.plan_scene_idx: np.ndarray
         self.plan_t: np.ndarray
         self.plan_bucket: np.ndarray
+        self.plan_is_leak: np.ndarray
 
         if self.train_mode:
             self.resample_epoch(self.seed)
@@ -497,7 +504,7 @@ class LeakWindowDataset(Dataset):
     def get_pipe_ids_in_order(self) -> List[str]:
         return self.corpus.get_pipe_ids_in_order()
 
-    def _valid_candidate_times(self, meta: Dict[str, Any], source: str) -> np.ndarray:
+    def _valid_leak_candidate_times(self, meta: Dict[str, Any], source: str) -> np.ndarray:
         min_t = self.seg_len - 1
         if source == "all":
             cand = np.asarray(meta["active_idx"], dtype=np.int64)
@@ -510,6 +517,25 @@ class LeakWindowDataset(Dataset):
         cand = cand[cand >= min_t]
         return cand.astype(np.int64, copy=False)
 
+    def _valid_noleak_candidate_times(self, meta: Dict[str, Any]) -> np.ndarray:
+        min_t = self.seg_len - 1
+        first_activation = int(meta["first_activation"])
+        if first_activation <= min_t:
+            return np.asarray([], dtype=np.int64)
+        return np.arange(min_t, first_activation, dtype=np.int64)
+
+    def _append_items(self, items_scene, items_t, items_bucket, items_is_leak, scene_idx, times, is_leak, meta):
+        for t in times:
+            tt = int(t)
+            if is_leak:
+                bucket = 1 if tt < int(meta["early_end"]) else 2
+            else:
+                bucket = 0
+            items_scene.append(int(scene_idx))
+            items_t.append(tt)
+            items_bucket.append(bucket)
+            items_is_leak.append(1 if is_leak else 0)
+
     def resample_epoch(self, seed: Optional[int] = None) -> None:
         if not self.train_mode:
             return
@@ -517,48 +543,52 @@ class LeakWindowDataset(Dataset):
         items_scene: List[int] = []
         items_t: List[int] = []
         items_bucket: List[int] = []
+        items_is_leak: List[int] = []
 
         scene_ids = list(self.scene_indices)
         rng.shuffle(scene_ids)
         for scene_idx in scene_ids:
             meta = self.corpus.get_scene_arrays(scene_idx)
-            cand = self._valid_candidate_times(meta, "all")
-            if cand.size == 0:
-                continue
-            replace = bool(cand.size < self.train_samples_per_scene)
-            sel = rng.choice(cand, size=self.train_samples_per_scene, replace=replace)
-            for t in np.sort(sel).tolist():
-                tt = int(t)
-                bucket = 0 if tt < int(meta["early_end"]) else 1
-                items_scene.append(int(scene_idx))
-                items_t.append(tt)
-                items_bucket.append(bucket)
+
+            if self.leak_samples_per_scene > 0:
+                leak_cand = self._valid_leak_candidate_times(meta, "all")
+                if leak_cand.size > 0:
+                    replace = bool(leak_cand.size < self.leak_samples_per_scene)
+                    leak_sel = rng.choice(leak_cand, size=self.leak_samples_per_scene, replace=replace)
+                    self._append_items(items_scene, items_t, items_bucket, items_is_leak, int(scene_idx), np.sort(leak_sel).tolist(), True, meta)
+
+            if self.noleak_samples_per_scene > 0:
+                noleak_cand = self._valid_noleak_candidate_times(meta)
+                if noleak_cand.size > 0:
+                    replace = bool(noleak_cand.size < self.noleak_samples_per_scene)
+                    noleak_sel = rng.choice(noleak_cand, size=self.noleak_samples_per_scene, replace=replace)
+                    self._append_items(items_scene, items_t, items_bucket, items_is_leak, int(scene_idx), np.sort(noleak_sel).tolist(), False, meta)
 
         self.plan_scene_idx = np.asarray(items_scene, dtype=np.int32)
         self.plan_t = np.asarray(items_t, dtype=np.int32)
         self.plan_bucket = np.asarray(items_bucket, dtype=np.int8)
+        self.plan_is_leak = np.asarray(items_is_leak, dtype=np.int8)
 
     def _build_eval_plan(self) -> None:
         items_scene: List[int] = []
         items_t: List[int] = []
         items_bucket: List[int] = []
+        items_is_leak: List[int] = []
         for scene_idx in self.scene_indices:
             meta = self.corpus.get_scene_arrays(scene_idx)
-            cand = self._valid_candidate_times(meta, self.eval_source)
-            if cand.size == 0:
-                continue
-            sel = cand[:: self.eval_stride]
-            if sel.size == 0:
-                sel = cand[:1]
-            for t in sel.tolist():
-                tt = int(t)
-                bucket = 0 if tt < int(meta["early_end"]) else 1
-                items_scene.append(int(scene_idx))
-                items_t.append(tt)
-                items_bucket.append(bucket)
+
+            leak_cand = self._valid_leak_candidate_times(meta, self.eval_source)
+            leak_sel = leak_cand[:: self.eval_stride]
+            self._append_items(items_scene, items_t, items_bucket, items_is_leak, int(scene_idx), leak_sel.tolist(), True, meta)
+
+            noleak_cand = self._valid_noleak_candidate_times(meta)
+            noleak_sel = noleak_cand[:: self.eval_stride]
+            self._append_items(items_scene, items_t, items_bucket, items_is_leak, int(scene_idx), noleak_sel.tolist(), False, meta)
+
         self.plan_scene_idx = np.asarray(items_scene, dtype=np.int32)
         self.plan_t = np.asarray(items_t, dtype=np.int32)
         self.plan_bucket = np.asarray(items_bucket, dtype=np.int8)
+        self.plan_is_leak = np.asarray(items_is_leak, dtype=np.int8)
 
     def __len__(self) -> int:
         return int(self.plan_scene_idx.shape[0])
@@ -566,7 +596,12 @@ class LeakWindowDataset(Dataset):
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         scene_idx = int(self.plan_scene_idx[idx])
         t = int(self.plan_t[idx])
-        bucket = "early" if int(self.plan_bucket[idx]) == 0 else "late"
+        is_leak = bool(int(self.plan_is_leak[idx]))
+        bucket_code = int(self.plan_bucket[idx])
+        if is_leak:
+            bucket = "early" if bucket_code == 1 else "late"
+        else:
+            bucket = "noleak"
         meta = self.corpus.get_scene_arrays(scene_idx)
 
         sl = slice(t - self.seg_len + 1, t + 1)
@@ -577,21 +612,29 @@ class LeakWindowDataset(Dataset):
         time_seg = meta["time_feat"][sl]
         if leak_noisy_seg.shape[0] != self.seg_len:
             raise ValueError(f"Segment length mismatch for scene_idx={scene_idx}, t={t}: got {leak_noisy_seg.shape[0]}, expect {self.seg_len}")
-        if not bool(meta["active_mask"][t]):
-            raise ValueError(f"Selected non-active sample for scene_idx={scene_idx}, t={t}")
 
-        pipe_label = int(meta["pipe_idx"])
+        active_t = bool(meta["active_mask"][t])
+        if is_leak and not active_t:
+            raise ValueError(f"Selected non-active leak sample for scene_idx={scene_idx}, t={t}")
+        if (not is_leak) and (active_t or t >= int(meta["first_activation"])):
+            raise ValueError(f"Selected active/non-pre-onset noleak sample for scene_idx={scene_idx}, t={t}")
+
+        true_pipe_idx = int(meta["pipe_idx"])
+        pipe_label = true_pipe_idx if is_leak else -1
+        det_target = 1.0 if is_leak else 0.0
+        sample_type = "leak" if is_leak else "noleak"
         return {
             "scenario_id": meta["scenario_id"],
             "leak_scenario_id": meta["leak_scenario_id"],
             "baseline_scenario_id": meta["baseline_scenario_id"],
             "scene_uid": meta["scene_uid"],
             "split": str(meta["split"]),
+            "sample_type": sample_type,
             "bucket": bucket,
             "t": str(meta["timestamps"][t]),
             "first_activation_t": str(meta["timestamps"][int(meta["first_activation"])]),
             "pipe_id": str(meta["pipe_id"]),
-            "pipe_idx": pipe_label,
+            "pipe_idx": true_pipe_idx,
             "leak_type": str(meta["leak_type"]),
             "leak_noisy_seg": torch.from_numpy(leak_noisy_seg),
             "baseline_noisy_seg": torch.from_numpy(baseline_noisy_seg),
@@ -599,7 +642,7 @@ class LeakWindowDataset(Dataset):
             "baseline_gt_seg": torch.from_numpy(baseline_gt_seg),
             "time_seg": torch.from_numpy(time_seg),
             "pipe_label": torch.tensor(pipe_label, dtype=torch.long),
-            "det_target": torch.tensor(1.0, dtype=torch.float32),
+            "det_target": torch.tensor(det_target, dtype=torch.float32),
             "l_pred": int(self.l_pred),
             "l_det": int(self.l_det),
         }
