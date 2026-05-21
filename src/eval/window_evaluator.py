@@ -223,6 +223,10 @@ class DetectorEvaluator:
     """
     Evaluator for single-leak detector validation/testing.
 
+    Expected batch fields:
+      - pipe_label: (B,), single target pipe index; -1 means no localization label.
+      - det_target: optional (B,), binary detection target.
+
     Main localization metrics:
       - leak_ar: average 1-based rank of the true pipe.
       - accuracy@K: fraction of samples whose true pipe is in Top-K predictions.
@@ -243,16 +247,34 @@ class DetectorEvaluator:
         success_radii_m: Sequence[float] = (50.0, 100.0, 300.0),
         det_threshold: float = 0.5,
         pipe_ignore_index: int = -1,
+        severity_bins_m3h: Sequence[float] = (0.0, 8.0, 16.0, 24.0, float("inf")),
     ) -> None:
         self.oracle = oracle
         self.topk_values = sorted(set(int(k) for k in topk_values if int(k) > 0))
         self.success_radii_m = [float(r) for r in success_radii_m]
         self.det_threshold = float(det_threshold)
         self.pipe_ignore_index = int(pipe_ignore_index)
+        bins = [float(x) for x in severity_bins_m3h]
+        if len(bins) < 2:
+            raise ValueError("severity_bins_m3h must contain at least two boundaries")
+        if any(b <= a for a, b in zip(bins[:-1], bins[1:])):
+            raise ValueError(f"severity_bins_m3h must be strictly increasing, got {bins}")
+        self.severity_bins_m3h = bins
+        self.severity_bin_labels = [self._format_severity_bin_label(bins[i], bins[i + 1]) for i in range(len(bins) - 1)]
 
     @staticmethod
     def _safe_div(num: float, den: float) -> float:
         return float(num / den) if den > 0 else 0.0
+
+    @staticmethod
+    def _format_severity_bin_label(lo: float, hi: float) -> str:
+        def _fmt(x: float) -> str:
+            if math.isinf(x):
+                return "inf"
+            if float(x).is_integer():
+                return str(int(x))
+            return str(x).replace(".", "p")
+        return f"{_fmt(lo)}_{_fmt(hi)}"
 
     @staticmethod
     def _f1_from_counts(tp: int, fp: int, fn: int) -> Tuple[float, float, float]:
@@ -316,6 +338,9 @@ class DetectorEvaluator:
         severity_n = 0
         severity_abs_err_sum = 0.0
         severity_sq_err_sum = 0.0
+        severity_bin_n = [0 for _ in self.severity_bin_labels]
+        severity_bin_abs_err_sum = [0.0 for _ in self.severity_bin_labels]
+        severity_bin_sq_err_sum = [0.0 for _ in self.severity_bin_labels]
 
         for batch in loader:
             model_inputs = prepare_inputs_fn(batch, device)
@@ -385,9 +410,22 @@ class DetectorEvaluator:
                 pred_m3h = valid_severity_pred * valid_scale
 
                 err = pred_m3h - valid_flow
+                abs_err = err.abs()
+                sq_err = err * err
                 severity_n += int(valid_label.numel())
-                severity_abs_err_sum += float(err.abs().sum().item())
-                severity_sq_err_sum += float((err * err).sum().item())
+                severity_abs_err_sum += float(abs_err.sum().item())
+                severity_sq_err_sum += float(sq_err.sum().item())
+
+                for bi, (lo, hi) in enumerate(zip(self.severity_bins_m3h[:-1], self.severity_bins_m3h[1:])):
+                    if math.isinf(hi):
+                        bin_mask = valid_flow >= lo
+                    else:
+                        bin_mask = (valid_flow >= lo) & (valid_flow < hi)
+                    if bin_mask.any():
+                        n_bin = int(bin_mask.sum().item())
+                        severity_bin_n[bi] += n_bin
+                        severity_bin_abs_err_sum[bi] += float(abs_err[bin_mask].sum().item())
+                        severity_bin_sq_err_sum[bi] += float(sq_err[bin_mask].sum().item())
 
             for i in range(valid_label.numel()):
                 yi = int(valid_label[i].item())
@@ -439,6 +477,21 @@ class DetectorEvaluator:
             metrics["severity_mae_m3h"] = float("nan")
             metrics["severity_rmse_m3h"] = float("nan")
 
+        severity_bins: Dict[str, Dict[str, float]] = {}
+        for label, n_bin, abs_sum, sq_sum in zip(
+            self.severity_bin_labels,
+            severity_bin_n,
+            severity_bin_abs_err_sum,
+            severity_bin_sq_err_sum,
+        ):
+            mae = self._safe_div(abs_sum, n_bin) if n_bin > 0 else float("nan")
+            rmse = math.sqrt(self._safe_div(sq_sum, n_bin)) if n_bin > 0 else float("nan")
+            severity_bins[label] = {"n": int(n_bin), "mae_m3h": mae, "rmse_m3h": rmse}
+            metrics[f"severity_n_bin_{label}"] = int(n_bin)
+            metrics[f"severity_mae_m3h_bin_{label}"] = mae
+            metrics[f"severity_rmse_m3h_bin_{label}"] = rmse
+        metrics["severity_bins"] = severity_bins
+
         return metrics
 
     def format_brief(self, tag: str, metrics: Dict[str, Any]) -> str:
@@ -460,4 +513,18 @@ class DetectorEvaluator:
         parts.append(f"det_recall={metrics.get('det_recall', float('nan')):.4f}")
         parts.append(f"det_n={int(metrics.get('num_samples', 0)) - int(metrics.get('num_loc_samples', 0))}")
         parts.append(f"loc_n={int(metrics.get('num_loc_samples', 0))}")
-        return " ".join(parts)
+        line = " ".join(parts)
+
+        bins = metrics.get("severity_bins")
+        if isinstance(bins, dict) and len(bins) > 0:
+            bin_parts = []
+            for label in self.severity_bin_labels:
+                item = bins.get(label, {})
+                n = int(item.get("n", 0))
+                mae = float(item.get("mae_m3h", float("nan")))
+                if n > 0:
+                    bin_parts.append(f"{label}:mae={mae:.3f},n={n}")
+                else:
+                    bin_parts.append(f"{label}:n=0")
+            line = line + "\n" + f"{tag} severity_bins: " + " | ".join(bin_parts)
+        return line

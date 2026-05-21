@@ -343,6 +343,31 @@ def metric_better(new_v: float, best_v: Optional[float], metric_name: str) -> bo
 
 
 # -----------------------------------------------------------------------------
+# Severity calibration
+# -----------------------------------------------------------------------------
+
+def _load_detector_checkpoint(detector: LeakDetector, ckpt_path: str | Path, device: torch.device) -> Dict[str, Any]:
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    state = ckpt.get("model_state", ckpt)
+    detector.load_state_dict(state)
+    return ckpt
+
+
+def _set_severity_calibration_trainable(detector: LeakDetector) -> List[str]:
+    for p in detector.parameters():
+        p.requires_grad = False
+    if not hasattr(detector, "severity_head"):
+        raise AttributeError("detector has no attribute 'severity_head'; cannot run severity calibration")
+    for p in detector.severity_head.parameters():
+        p.requires_grad = True
+    return [name for name, p in detector.named_parameters() if p.requires_grad]
+
+
+def _trainable_parameters(module: nn.Module) -> List[torch.nn.Parameter]:
+    return [p for p in module.parameters() if p.requires_grad]
+
+
+# -----------------------------------------------------------------------------
 # Training / experiment runner
 # -----------------------------------------------------------------------------
 
@@ -360,8 +385,13 @@ def train_one_epoch(
     grad_clip_max_norm: Optional[float] = None,
     log_every: int = 50,
     quiet: bool = False,
+    severity_calibrate: bool = False,
 ) -> float:
-    detector.train()
+    if severity_calibrate:
+        detector.eval()
+        detector.severity_head.train()
+    else:
+        detector.train()
     if predictor is not None:
         predictor.eval()
 
@@ -399,7 +429,7 @@ def train_one_epoch(
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         if grad_clip_max_norm is not None and grad_clip_max_norm > 0:
-            torch.nn.utils.clip_grad_norm_(detector.parameters(), max_norm=float(grad_clip_max_norm))
+            torch.nn.utils.clip_grad_norm_(_trainable_parameters(detector), max_norm=float(grad_clip_max_norm))
         optimizer.step()
 
         bsz = int(pipe_label.size(0))
@@ -429,16 +459,18 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--test_scene_count", type=int, default=6, help="number of test scenes per pipe")
     ap.add_argument("--leak_samples_per_scene", type=int, default=30, help="number of leak windows randomly sampled per scene in training mode")
     ap.add_argument("--noleak_samples_per_scene", type=int, default=0, help="number of pre-onset no-leak windows randomly sampled per scene in training mode")
-    ap.add_argument("--severity_scale", type=float, default=32.0, help="m3/h scale used to normalize severity targets")
 
     ap.add_argument("--predictor_ckpt", type=str, required=True, help="predictor ckpt used for stats and predictor residual")
+    ap.add_argument("--init_detector_ckpt", type=str, default=None, help="optional detector checkpoint used to initialize the detector")
     ap.add_argument("--inp_path", type=str, required=True, help="EPANET inp path")
     ap.add_argument("--out_dir", type=str, default="results/Tmp")
     ap.add_argument("--residual_sources", type=str, nargs="+", default=["predictor", "oracle"], choices=["predictor", "oracle"])
+    ap.add_argument("--severity_calibrate", action="store_true", help="freeze detector except severity_head and train only severity calibration")
 
     ap.add_argument("--l_pred", type=int, default=36)
     ap.add_argument("--l_det", type=int, default=36)
     ap.add_argument("--step_min", type=int, default=5)
+    ap.add_argument("--severity_scale", type=float, default=32.0, help="m3/h scale used to normalize severity targets")
     ap.add_argument("--q0", type=float, default=1e-6)
     ap.add_argument("--early_hours", type=float, default=6.0)
 
@@ -508,6 +540,8 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     device = pick_device(args.device)
     set_seed(args.seed)
+    if args.severity_calibrate and not args.init_detector_ckpt:
+        raise ValueError("--severity_calibrate requires --init_detector_ckpt")
 
     if not args.quiet:
         print(f"{now()} device={device} seed={args.seed}")
@@ -515,6 +549,10 @@ def main() -> None:
         print(f"{now()} scene_count_per_pipe train={args.train_scene_count} val={args.val_scene_count} test={args.test_scene_count}")
         print(f"{now()} samples_per_scene leak={args.leak_samples_per_scene} noleak={args.noleak_samples_per_scene}")
         print(f"{now()} severity_scale={args.severity_scale} severity_weight={args.severity_weight}")
+        if args.init_detector_ckpt:
+            print(f"{now()} init_detector_ckpt={args.init_detector_ckpt}")
+        if args.severity_calibrate:
+            print(f"{now()} severity_calibrate=True; only severity_head parameters will be trainable")
 
     predictor, predictor_ckpt = load_predictor(args.predictor_ckpt, device)
     sensor_ids: List[str] = list(predictor_ckpt["sensor_ids"])
@@ -625,13 +663,17 @@ def main() -> None:
     )
     detector.to(device)
 
+    effective_det_weight = 0.0 if args.severity_calibrate else args.det_weight
+    effective_loc_weight = 0.0 if args.severity_calibrate else args.loc_weight
     loss_fn = LeakDetectorLoss(
-        det_weight=args.det_weight,
-        loc_weight=args.loc_weight,
+        det_weight=effective_det_weight,
+        loc_weight=effective_loc_weight,
         severity_weight=args.severity_weight,
         pipe_ignore_index=args.pipe_ignore_index,
         label_smoothing=args.label_smoothing,
     )
+    if args.severity_calibrate and (args.det_weight != 0.0 or args.loc_weight != 0.0) and not args.quiet:
+        print(f"{now()} [WARN] severity_calibrate=True: effective det_weight=0.0 and loc_weight=0.0; only severity loss is optimized")
 
     topk_values = [int(x.strip()) for x in args.topk_values.split(",") if x.strip()]
     success_radii_m = [float(x.strip()) for x in args.success_radii_m.split(",") if x.strip()]
@@ -651,6 +693,11 @@ def main() -> None:
             for k, rows in scene_plan.items()
         },
         "split_summary": {k: summarize_rows(v) for k, v in scene_plan.items()},
+        "effective_loss_weights": {
+            "det_weight": float(effective_det_weight),
+            "loc_weight": float(effective_loc_weight),
+            "severity_weight": float(args.severity_weight),
+        },
         "results": {},
     }
 
@@ -672,10 +719,22 @@ def main() -> None:
         last_path = out_dir / f"last_{residual_source}.ckpt"
         epoch_logs: List[Dict[str, Any]] = []
 
-        # Fair init across residual sources.
+        # Fair init across residual sources, unless a checkpoint is provided.
         set_seed(args.seed)
-        detector.apply(lambda m: m.reset_parameters() if hasattr(m, "reset_parameters") else None)
-        optimizer = torch.optim.AdamW(detector.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+        if args.init_detector_ckpt:
+            _ = _load_detector_checkpoint(detector, args.init_detector_ckpt, device)
+        else:
+            detector.apply(lambda m: m.reset_parameters() if hasattr(m, "reset_parameters") else None)
+
+        if args.severity_calibrate:
+            trainable_names = _set_severity_calibration_trainable(detector)
+            if not args.quiet:
+                print(f"{now()} [{residual_source}] severity calibration trainable params={trainable_names}")
+        else:
+            for p in detector.parameters():
+                p.requires_grad = True
+
+        optimizer = torch.optim.AdamW(_trainable_parameters(detector), lr=args.lr, weight_decay=args.weight_decay)
 
         for epoch in range(1, args.epochs + 1):
             train_ds.resample_epoch(train_ds.seed + epoch)
@@ -694,6 +753,7 @@ def main() -> None:
                 grad_clip_max_norm=current_grad_clip,
                 log_every=args.log_every,
                 quiet=args.quiet,
+                severity_calibrate=args.severity_calibrate,
             )
             val_metrics = evaluator.evaluate(detector, val_loader, device, prepare_inputs_fn=prepare_inputs_fn, loss_fn=loss_fn)
             if args.select_metric not in val_metrics:

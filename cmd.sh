@@ -37,33 +37,26 @@
 
 
 # python -u scripts/train_detector.py \
-# 	--data_root data/simulate/L-TOWN-A/leakage/single_sc36 \
-# 	--predictor_ckpt results/L-TOWN-A/predictor_v1.ckpt \
-# 	--inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
-#   --train_scene_count 24 --val_scene_count 6 --test_scene_count 6 --train_samples_per_scene 30 \
-# 	--residual_sources oracle \
-#   --eval_stride 16 --test_stride 8 \
-#   --epochs 10 --log_every 500
+#   --data_root data/simulate/L-TOWN-A/leakage/single_sc36 \
+#   --predictor_ckpt results/L-TOWN-A/predictor_v1.ckpt \
+#   --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+#   --residual_sources predictor \
+#   --train_scene_count 24 --val_scene_count 6 --test_scene_count 6 --leak_samples_per_scene 30 --noleak_samples_per_scene 15 \
+#   --det_weight 1.0 --loc_weight 1.0 --severity_weight 0.5 \
+#   --eval_stride 8 --test_stride 8 \
+#   --select_metric success_at_300 \
+#   --epochs 10 --seed 42 --log_every 500
 
-python -u scripts/train_detector.py \
-  --data_root data/simulate/L-TOWN-A/leakage/single_sc36 \
-  --predictor_ckpt results/L-TOWN-A/predictor_v1.ckpt \
-  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
-  --residual_sources oracle \
-  --train_scene_count 24 --val_scene_count 6 --test_scene_count 6 --leak_samples_per_scene 30 --noleak_samples_per_scene 15 \
-  --severity_scale 32.0 \
-  --det_weight 1.0 --loc_weight 1.0 --severity_weight 1.0 \
-  --eval_stride 8 --test_stride 8 \
-  --select_metric severity_mae_m3h \
-  --epochs 10 --seed 42 --log_every 500
-
-python -u scripts/train_detector.py \
-  --data_root data/simulate/L-TOWN-A/leakage/single_sc36 \
-  --predictor_ckpt results/L-TOWN-A/predictor_v1.ckpt \
-  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
-  --residual_sources oracle \
-  --train_scene_count 24 --val_scene_count 6 --test_scene_count 6 --leak_samples_per_scene 30 --noleak_samples_per_scene 15 \
-  --severity_scale 32.0 \
-  --det_weight 1.0 --loc_weight 1.0 --severity_weight 2.0 \
-  --eval_stride 8 --test_stride 8 \
-  --epochs 10 --seed 42 --log_every 500
+# python -u scripts/train_detector.py \
+#   --data_root data/simulate/L-TOWN-A/leakage/single_sc36 \
+#   --predictor_ckpt results/L-TOWN-A/predictor_v1.ckpt \
+#   --init_detector_ckpt results/Tmp/best_predictor.ckpt \
+#   --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+#   --out_dir results/L-TOWN-A \
+#   --residual_sources predictor --severity_calibrate \
+#   --train_scene_count 24 --val_scene_count 6 --test_scene_count 6 --leak_samples_per_scene 60 --noleak_samples_per_scene 0 \
+#   --lr 3e-4 \
+#   --det_weight 0.0 --loc_weight 0.0 --severity_weight 1.0 \
+#   --eval_stride 8 --test_stride 8 \
+#   --select_metric severity_mae_m3h \
+#   --epochs 15 --seed 42 --log_every 500

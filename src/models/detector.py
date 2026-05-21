@@ -348,7 +348,6 @@ class EventSeverityHead(nn.Module):
         self.res_proj = nn.Sequential(
             nn.Linear(4, dim),
             nn.GELU(),
-            # nn.LayerNorm(dim),
         )
         self.mlp = nn.Sequential(
             nn.Linear(dim * 4, hidden_dim),
