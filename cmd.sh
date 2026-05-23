@@ -2,6 +2,15 @@
 #   --config configs/sim_LTA.yaml \
 #   --output_root data/simulate/L-TOWN-A/normal/dataset_v1 \
 #   --n_windows 200
+# python -u src/data_gen/predictor_generation.py \
+#   --config configs/sim_LTA.yaml \
+#   --output_root data/simulate/L-TOWN-A/predictor/pretrain_normal_1200x1d \
+#   --n_scenarios 1200 \
+#   --onset_pipe_coverage_ratio 1.0 --onset_pipe_sample_mode random \
+#   --pre_list 1d --post_list 3h \
+#   --num_workers 20 \
+#   --seed 42 
+
 
 # python -u src/data_gen/leak_generation.py \
 #   --config configs/sim_LTA.yaml \

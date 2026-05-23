@@ -1,4 +1,5 @@
 from __future__ import annotations
+import sys
 import os
 import math
 import json
@@ -10,7 +11,8 @@ import pandas as pd
 import networkx as nx
 import wntr
 
-from config_io import SimConfig, AnyDist
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
+from src.data_gen.config_io import SimConfig, AnyDist
 
 def enable_wntr_leak_area_setter():
     # 让 ControlAction(leak_node, "leak_area", ...) 可写

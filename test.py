@@ -1,236 +1,143 @@
-import pandas as pd
+from __future__ import annotations
+
+import argparse
+import importlib.util
+from pathlib import Path
+from typing import List, Optional
+
 import numpy as np
-import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
-
-csv_path = "data/raw/L-TOWN/2019_Leakages.csv"
-
-# =========================
-# 可调参数
-# =========================
-
-smooth_window = "24h"          # 用于削弱日周期波动
-initial_window = "24h"         # 初期流量估计窗口
-plateau_window = "24h"         # 后期平台流量估计窗口
-
-relative_growth_threshold = 0.20   # 平台值相对初期值至少增长 20%
-absolute_growth_threshold = 0.0    # 也可设为 0.001 或更大，视流量单位而定
-reach_ratio = 0.90                 # 达到 initial -> plateau 增幅的 90% 时认为上升结束
-
-min_rising_duration = pd.Timedelta("6h")   # 太短的“上升”不认为是真正渐进式
+import pandas as pd
 
 
-# =========================
-# 读取数据
-# =========================
-
-df = pd.read_csv(
-    csv_path,
-    sep=";",
-    decimal=",",
-    parse_dates=[0]
-)
-
-time_col = df.columns[0]
-pipe_cols = df.columns[1:]
-
-df = df.sort_values(time_col).reset_index(drop=True)
-df = df.set_index(time_col)
-
-intervals = []
-always_nonzero_pipes = []
+def _load_datasets_module(path: str | Path):
+    path = Path(path)
+    spec = importlib.util.spec_from_file_location("datasets_v1_debug", str(path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot import datasets module from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
-# =========================
-# 工具函数
-# =========================
-
-def find_nonzero_intervals(mask: np.ndarray):
-    """
-    给定 bool mask，返回连续 True 区间的起止位置。
-    """
-    padded = np.r_[False, mask, False]
-    starts = np.flatnonzero((~padded[:-1]) & padded[1:])
-    ends = np.flatnonzero(padded[:-1] & (~padded[1:])) - 1
-    return starts, ends
+def _parse_sensor_ids(s: Optional[str]) -> Optional[List[str]]:
+    if not s:
+        return None
+    parts = [x.strip() for x in s.split(",")]
+    return [x for x in parts if x]
 
 
-def estimate_rising_stage(segment: pd.Series):
-    """
-    输入某个管段的一个连续非零泄漏区间，判断是否存在上升阶段。
+def _df_block(timestamps, arr: np.ndarray, sensor_ids: List[str], idx: np.ndarray) -> pd.DataFrame:
+    df = pd.DataFrame(arr[idx, :], columns=sensor_ids)
+    df.insert(0, "datetime", [str(pd.Timestamp(timestamps[int(i)])) for i in idx])
+    df.insert(1, "t_idx", idx.astype(int))
+    return df
 
-    返回：
-    has_rising_stage: bool
-    rising_end_time: Timestamp 或 None
-    initial: float
-    plateau: float
-    trend: pd.Series
-    """
-    segment = segment.astype(float)
 
-    # 为了避免极小负值或异常值，泄漏区间内部只保留正值
-    segment = segment[segment > 0]
+def _print_block(title: str, timestamps, arr: np.ndarray, sensor_ids: List[str], idx: np.ndarray, float_fmt: str) -> None:
+    print(f"\n[{title}] rows={len(idx)}, sensors={sensor_ids}")
+    if len(idx) == 0:
+        print("<empty>")
+        return
+    df = _df_block(timestamps, arr, sensor_ids, idx)
+    with pd.option_context("display.width", 240, "display.max_columns", 200):
+        print(df.to_string(index=False, float_format=lambda x: format(float(x), float_fmt)))
 
-    if len(segment) < 3:
-        return False, None, np.nan, np.nan, segment
 
-    # 1. 用时间窗口滚动中位数提取慢变化趋势
-    trend = (
-        segment
-        .rolling(smooth_window, min_periods=1, center=True)
-        .median()
+def main() -> None:
+    ap = argparse.ArgumentParser(
+        description="Inspect one PredictorScenarioCorpus scene: observed vs known_state head/tail and optional onset neighborhood."
     )
+    ap.add_argument("--data_root", type=str, required=True, help="Root directory containing predictor_generation.py manifest.jsonl and HDF5 shards")
+    ap.add_argument("--datasets_py", type=str, default="datasets_v1.py", help="Path to datasets_v1.py")
+    ap.add_argument("--manifest_name", type=str, default="manifest.jsonl")
+    ap.add_argument("--scene_idx", type=int, default=0, help="Scene index in PredictorScenarioCorpus")
+    ap.add_argument("--n", type=int, default=5, help="Number of head/tail rows to print")
+    ap.add_argument("--num_sensors", type=int, default=5, help="If --sensor_ids is omitted, print first K sensors")
+    ap.add_argument("--sensor_ids", type=str, default=None, help="Comma-separated sensor ids to print, e.g. n1,n2,n3")
+    ap.add_argument("--max_scenes", type=int, default=None, help="Optionally limit scenes loaded from manifest")
+    ap.add_argument("--around_onset", type=int, default=5, help="Rows before/after onset to print; 0 disables")
+    ap.add_argument("--float_fmt", type=str, default=".4f")
+    args = ap.parse_args()
 
-    # 2. 初期值：泄漏开始后一段时间内的趋势中位数
-    start_time = trend.index[0]
-    end_time = trend.index[-1]
+    mod = _load_datasets_module(args.datasets_py)
+    Corpus = mod.PredictorScenarioCorpus
 
-    initial_part = trend.loc[
-        start_time : min(start_time + pd.Timedelta(initial_window), end_time)
-    ]
-
-    plateau_part = trend.loc[
-        max(start_time, end_time - pd.Timedelta(plateau_window)) : end_time
-    ]
-
-    initial = initial_part.median()
-    plateau = plateau_part.median()
-
-    if not np.isfinite(initial) or not np.isfinite(plateau):
-        return False, None, initial, plateau, trend
-
-    growth_abs = plateau - initial
-    growth_rel = growth_abs / max(abs(initial), 1e-12)
-
-    # 3. 判断是否真的存在明显增长
-    if growth_abs <= absolute_growth_threshold:
-        return False, None, initial, plateau, trend
-
-    if growth_rel < relative_growth_threshold:
-        return False, None, initial, plateau, trend
-
-    # 4. 找到上升阶段终点：趋势首次达到最终平台的某个比例
-    target = initial + reach_ratio * (plateau - initial)
-
-    reached = trend[trend >= target]
-
-    if len(reached) == 0:
-        return False, None, initial, plateau, trend
-
-    rising_end_time = reached.index[0]
-
-    # 5. 上升阶段太短，则认为不是渐进式泄漏
-    if rising_end_time - start_time < min_rising_duration:
-        return False, None, initial, plateau, trend
-
-    return True, rising_end_time, initial, plateau, trend
-
-
-# =========================
-# 提取泄漏区间与上升阶段
-# =========================
-
-for pipe in pipe_cols:
-    flow = df[pipe].fillna(0).astype(float)
-    leak_mask = flow.to_numpy() > 0
-
-    # 忽略一直非零的管段
-    if leak_mask.all():
-        always_nonzero_pipes.append(pipe)
-        continue
-
-    # 忽略从未泄漏的管段
-    if not leak_mask.any():
-        continue
-
-    starts, ends = find_nonzero_intervals(leak_mask)
-
-    for s, e in zip(starts, ends):
-        segment = flow.iloc[s:e + 1]
-
-        has_rising, rising_end_time, initial, plateau, trend = estimate_rising_stage(segment)
-
-        intervals.append({
-            "pipe": pipe,
-            "start": segment.index[0],
-            "end": segment.index[-1],
-            "has_rising_stage": has_rising,
-            "rising_end": rising_end_time,
-            "initial": initial,
-            "plateau": plateau,
-        })
-
-
-# =========================
-# 排序
-# =========================
-
-intervals = sorted(intervals, key=lambda x: (x["start"], x["end"]))
-
-print("忽略的一直非零管段：", always_nonzero_pipes)
-print("绘制泄漏区间数量：", len(intervals))
-print("识别为存在上升阶段的区间数量：", sum(x["has_rising_stage"] for x in intervals))
-
-
-# =========================
-# 绘图
-# =========================
-
-fig, ax = plt.subplots(figsize=(15, max(5, 0.36 * len(intervals))))
-
-for y, item in enumerate(intervals):
-    # 整段泄漏持续时间
-    ax.hlines(
-        y=y,
-        xmin=item["start"],
-        xmax=item["end"],
-        linewidth=6,
-        color="tab:blue",
-        label="Stable leakage period" if y == 0 else None
+    chosen_sensor_ids = _parse_sensor_ids(args.sensor_ids)
+    corpus = Corpus.from_manifest(
+        args.data_root,
+        manifest_name=args.manifest_name,
+        sensor_ids=None,  # load all first; choose display sensors below
+        standardizer=None,  # keep raw pressure values for inspection
+        max_scenes=args.max_scenes,
     )
+    if args.scene_idx < 0 or args.scene_idx >= len(corpus.scene_ids):
+        raise IndexError(f"scene_idx={args.scene_idx} out of range [0, {len(corpus.scene_ids)-1}]")
 
-    # 上升阶段覆盖为橙色
-    if item["has_rising_stage"]:
-        ax.hlines(
-            y=y,
-            xmin=item["start"],
-            xmax=item["rising_end"],
-            linewidth=6,
-            color="tab:orange",
-            label="Rising stage" if y == 0 else None
-        )
+    meta = corpus.get_scene_arrays(args.scene_idx)
+    all_sensors = corpus.get_sensor_node_ids()
+    if chosen_sensor_ids is None:
+        chosen_sensor_ids = all_sensors[: max(1, int(args.num_sensors))]
+    missing = [s for s in chosen_sensor_ids if s not in all_sensors]
+    if missing:
+        raise ValueError(f"Requested sensor_ids not in corpus: {missing}. Available first 20: {all_sensors[:20]}")
+    sensor_idx = [all_sensors.index(s) for s in chosen_sensor_ids]
 
-    plateau_str = f"{item['plateau']:.3f}" if np.isfinite(item["plateau"]) else "nan"
-    ax.text(
-        1.01,   # 1.0 是最右边，1.01 是稍微外面一点
-        y,
-        plateau_str,
-        transform=ax.get_yaxis_transform(),
-        va="center",
-        fontsize=10,
-        color="tab:green"
-    )
+    timestamps = meta["timestamps"]
+    observed = np.asarray(meta["observed"], dtype=np.float32)[:, sensor_idx]
+    known_state = np.asarray(meta["known_state"], dtype=np.float32)[:, sensor_idx]
+    diff = observed - known_state
+    T = observed.shape[0]
+    n = max(1, int(args.n))
+    head_idx = np.arange(0, min(n, T), dtype=np.int64)
+    tail_idx = np.arange(max(0, T - n), T, dtype=np.int64)
 
-ax.set_yticks(range(len(intervals)))
-ax.set_yticklabels([
-    (
-        f"{item['pipe']}  "
-        f"({item['start'].strftime('%m-%d %H:%M')} ~ {item['end'].strftime('%m-%d %H:%M')})"
-    )
-    for item in intervals
-])
+    print("=" * 80)
+    print("Predictor scene summary")
+    print("=" * 80)
+    print(f"data_root             : {args.data_root}")
+    print(f"scene_idx             : {args.scene_idx}")
+    print(f"scenario_id           : {meta.get('scenario_id')}")
+    print(f"scene_uid             : {meta.get('scene_uid')}")
+    print(f"source                : {meta.get('source')}")
+    print(f"state_id              : {meta.get('state_id')}")
+    print(f"known_pipe_ids        : {meta.get('known_pipe_ids')}")
+    print(f"onset_pipe_id         : {meta.get('onset_pipe_id')}")
+    print(f"first_activation_idx  : {meta.get('first_activation')}")
+    if meta.get("first_activation") is not None:
+        print(f"first_activation_time : {pd.Timestamp(timestamps[int(meta['first_activation'])])}")
+    print(f"T, num_sensors        : {T}, {len(all_sensors)}")
+    print(f"display_sensors       : {chosen_sensor_ids}")
 
-ax.invert_yaxis()
-ax.set_xlabel("Timestamp")
-ax.set_ylabel("Leakage pipe")
-ax.set_title("Leakage intervals by pipe with estimated rising stages")
+    _print_block("observed head", timestamps, observed, chosen_sensor_ids, head_idx, args.float_fmt)
+    _print_block("known_state head", timestamps, known_state, chosen_sensor_ids, head_idx, args.float_fmt)
+    _print_block("observed-known_state head", timestamps, diff, chosen_sensor_ids, head_idx, args.float_fmt)
 
-ax.xaxis.set_major_locator(mdates.MonthLocator())
-ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
-plt.xticks(rotation=45)
+    _print_block("observed tail", timestamps, observed, chosen_sensor_ids, tail_idx, args.float_fmt)
+    _print_block("known_state tail", timestamps, known_state, chosen_sensor_ids, tail_idx, args.float_fmt)
+    _print_block("observed-known_state tail", timestamps, diff, chosen_sensor_ids, tail_idx, args.float_fmt)
 
-ax.grid(axis="x", linestyle="--", alpha=0.4)
-ax.legend(loc="upper right")
+    tau = meta.get("first_activation")
+    if tau is not None and int(args.around_onset) > 0:
+        k = int(args.around_onset)
+        lo = max(0, int(tau) - k)
+        hi = min(T, int(tau) + k + 1)
+        onset_idx = np.arange(lo, hi, dtype=np.int64)
+        _print_block("observed around onset", timestamps, observed, chosen_sensor_ids, onset_idx, args.float_fmt)
+        _print_block("known_state around onset", timestamps, known_state, chosen_sensor_ids, onset_idx, args.float_fmt)
+        _print_block("observed-known_state around onset", timestamps, diff, chosen_sensor_ids, onset_idx, args.float_fmt)
 
-plt.tight_layout()
-plt.savefig("test.png")
+    # Simple numeric checks.
+    print("\n[checks]")
+    print(f"mean |observed-known_state| head : {float(np.mean(np.abs(diff[head_idx]))):.6g}")
+    print(f"mean |observed-known_state| tail : {float(np.mean(np.abs(diff[tail_idx]))):.6g}")
+    if tau is not None:
+        before = np.arange(max(0, int(tau) - n), int(tau), dtype=np.int64)
+        after = np.arange(int(tau), min(T, int(tau) + n), dtype=np.int64)
+        if len(before) > 0:
+            print(f"mean |diff| before onset      : {float(np.mean(np.abs(diff[before]))):.6g}")
+        if len(after) > 0:
+            print(f"mean |diff| after onset       : {float(np.mean(np.abs(diff[after]))):.6g}")
+
+
+if __name__ == "__main__":
+    main()

@@ -707,154 +707,698 @@ class LeakWindowDataset(Dataset):
             "l_det": int(self.l_det),
         }
 
+    
 
-# ----------------------------
-# Caching loader
-# ----------------------------
-@dataclass
-class _LoadedSeries:
-    noisy: np.ndarray # (T, S) float32
-    gt: np.ndarray # (T, S) float32
-    time_feat: np.ndarray # (T, 9) float32
-    timestamps: pd.DatetimeIndex
-    sensor_ids: List[str]
+# -----------------------------------------------------------------------------
+# Predictor corpus and window dataset
+# -----------------------------------------------------------------------------
 
 
-class ScenarioStore:
-    """Lazy loader with small in-memory cache. Keeps arrays in float32."""
+_PREDICTOR_BUCKET_TO_CODE = {"clean": 0, "cross_onset": 1, "stable": 2}
+_PREDICTOR_CODE_TO_BUCKET = {v: k for k, v in _PREDICTOR_BUCKET_TO_CODE.items()}
+
+
+def _decode_h5_str(x: Any) -> str:
+    if isinstance(x, bytes):
+        return x.decode("utf-8")
+    if isinstance(x, np.bytes_):
+        return x.astype(str)
+    return str(x)
+
+
+def _load_flat_timeseries_from_h5(h5: Any, prefix: str, group_idx: int) -> Optional[Dict[str, Any]]:
+    """Load one variable-length timeseries entry written by predictor_generation.py.
+
+    The flat HDF5 format stores per-group offsets/lengths and shared value arrays:
+      {prefix}_offsets, {prefix}_lengths, {prefix}_timestamps, {prefix}_values,
+      {prefix}_columns_json, {prefix}_meta_json.
+    """
+    off_key = f"{prefix}_offsets"
+    len_key = f"{prefix}_lengths"
+    if off_key not in h5 or len_key not in h5:
+        return None
+    offset = int(h5[off_key][group_idx])
+    length = int(h5[len_key][group_idx])
+    cols_json = _decode_h5_str(h5[f"{prefix}_columns_json"][group_idx]) if f"{prefix}_columns_json" in h5 else ""
+    meta_json = _decode_h5_str(h5[f"{prefix}_meta_json"][group_idx]) if f"{prefix}_meta_json" in h5 else ""
+    if offset < 0 or length <= 0:
+        return None
+    ts = np.asarray(h5[f"{prefix}_timestamps"][offset: offset + length], dtype=np.int64)
+    vals = np.asarray(h5[f"{prefix}_values"][offset: offset + length], dtype=np.float32)
+    cols = json.loads(cols_json) if cols_json else []
+    meta_obj = json.loads(meta_json) if meta_json else {}
+    return {
+        "timestamps_ns": ts,
+        "values": vals,
+        "columns": [str(c) for c in cols],
+        "meta": meta_obj,
+    }
+
+
+def _reorder_matrix_columns_np(values: np.ndarray, cols: Sequence[str], expected_cols: Sequence[str], *, what: str) -> np.ndarray:
+    col_to_idx = {str(c): i for i, c in enumerate(cols)}
+    missing = [str(c) for c in expected_cols if str(c) not in col_to_idx]
+    if missing:
+        raise ValueError(f"Missing columns in {what}: {missing[:10]} (and {max(0, len(missing)-10)} more)")
+    order = [col_to_idx[str(c)] for c in expected_cols]
+    return np.asarray(values[:, order], dtype=np.float32)
+
+
+def _load_manifest_with_root(data_root: str | Path, manifest_name: str = "manifest.jsonl") -> List[Dict[str, Any]]:
+    data_root = Path(data_root)
+    rows = _filter_ok(_read_manifest_jsonl(data_root / manifest_name))
+    for r in rows:
+        r.setdefault("data_root", str(data_root))
+    return rows
+
+
+def _infer_sensor_ids_from_predictor_rows(scene_rows: Sequence[Dict[str, Any]]) -> List[str]:
+    if not scene_rows:
+        raise ValueError("Cannot infer sensor_ids from empty predictor scene rows")
+    row = scene_rows[0]
+    h5_path = _require_h5_full_path(row)
+    group_idx = int(row["h5_group_index"])
+    with h5py.File(str(h5_path), "r") as h5:
+        for prefix in ("observed_sensors", "observed_sensors_gt", "known_state_sensors", "known_state_sensors_gt"):
+            ent = _load_flat_timeseries_from_h5(h5, prefix, group_idx)
+            if ent is not None and ent.get("columns"):
+                return [str(c) for c in ent["columns"]]
+    raise ValueError(f"Unable to infer sensor_ids from {h5_path}, group_idx={group_idx}")
+
+
+def _parse_optional_intervals(stable_intervals: Optional[Sequence[Tuple[Any, Any]]]) -> Optional[List[Tuple[pd.Timestamp, pd.Timestamp]]]:
+    if stable_intervals is None:
+        return None
+    out: List[Tuple[pd.Timestamp, pd.Timestamp]] = []
+    for item in stable_intervals:
+        if isinstance(item, dict):
+            st = item.get("start") or item.get("start_datetime")
+            ed = item.get("end") or item.get("end_datetime")
+        else:
+            st, ed = item
+        st_ts = pd.Timestamp(st)
+        ed_ts = pd.Timestamp(ed)
+        if ed_ts <= st_ts:
+            raise ValueError(f"Invalid stable interval: start={st_ts}, end={ed_ts}")
+        out.append((st_ts, ed_ts))
+    return out
+
+
+def _build_stable_mask(timestamps: pd.DatetimeIndex, stable_intervals: Optional[Sequence[Tuple[Any, Any]]]) -> np.ndarray:
+    mask = np.ones((len(timestamps),), dtype=np.bool_)
+    intervals = _parse_optional_intervals(stable_intervals)
+    if intervals is None:
+        return mask
+    mask[:] = False
+    for st, ed in intervals:
+        mask |= np.asarray((timestamps >= st) & (timestamps <= ed), dtype=np.bool_)
+    return mask
+
+
+class PredictorScenarioCorpus:
+    """In-memory corpus for state-adaptive Predictor training.
+
+    The simulation constructor reads flat HDF5 shards generated by ``predictor_generation.py``.
+    Each scene stores paired curves:
+      - observed:      P_{S+B_onset} if onset is enabled, otherwise P_S-like observation.
+      - known_state:   P_S target curve.
+
+    ``from_observation_csv`` creates the same internal representation from a historical observation sequence.
+    """
+
     def __init__(
         self,
-        root: Path,
+        scene_rows: Sequence[Dict[str, Any]],
+        *,
         sensor_ids: Optional[Sequence[str]] = None,
         standardizer: Optional[SensorStandardizer] = None,
-        cache_size: int = 32,
+        step_min: int = 5,
+        q0: float = 1e-6,
     ) -> None:
-        self.root = Path(root)
-        self.sensor_ids = list(sensor_ids) if sensor_ids is not None else None
-        self.standardizer = standardizer
-        self.cache_size = int(cache_size)
-        self._cache: Dict[str, _LoadedSeries] = {}
-        self._lru: List[str] = []
+        if sensor_ids is None:
+            sensor_ids = _infer_sensor_ids_from_predictor_rows(scene_rows)
+        self._init_empty(sensor_ids=sensor_ids, standardizer=standardizer, step_min=step_min, q0=q0)
+        self._load_simulation_rows(scene_rows)
 
-    def _cache_put(self, key: str, val: _LoadedSeries) -> None:
-        if key in self._cache:
-            return
-        self._cache[key] = val
-        self._lru.append(key)
-        if len(self._lru) > self.cache_size:
-            old = self._lru.pop(0)
-            self._cache.pop(old, None)
-
-    def get(self, scene_id: str) -> _LoadedSeries:
-        if scene_id in self._cache:
-            # refresh LRU
-            try:
-                self._lru.remove(scene_id)
-            except ValueError:
-                pass
-            self._lru.append(scene_id)
-            return self._cache[scene_id]
-
-        noisy_path = self.root / scene_id / "sensors.csv"
-        gt_path = self.root / scene_id / "sensors_gt.csv"
-        df_noisy = pd.read_csv(noisy_path, index_col=0, parse_dates=True)
-        df_gt = pd.read_csv(gt_path, index_col=0, parse_dates=True)
-
-        if self.sensor_ids is None:
-            self.sensor_ids = list(df_noisy.columns)
-
-        df_noisy = _ensure_sensor_order(df_noisy, self.sensor_ids)
-        df_gt = _ensure_sensor_order(df_gt, self.sensor_ids)
-
-        ts = df_noisy.index
-        if not ts.equals(df_gt.index):
-            raise ValueError(f"Timestamps mismatch between sensors.csv and sensors_gt.csv in {scene_id}")
-
-        x_noisy = df_noisy.to_numpy(dtype=np.float32)
-        x_gt = df_gt.to_numpy(dtype=np.float32)
-
-        if self.standardizer is not None:
-            x_noisy = self.standardizer.transform(x_noisy)
-            x_gt = self.standardizer.transform(x_gt)
-
-        tf = make_time_features(ts)
-
-        loaded = _LoadedSeries(
-            noisy=x_noisy,
-            gt=x_gt,
-            time_feat=tf,
-            timestamps=ts,
-            sensor_ids=list(self.sensor_ids),
-        )
-        self._cache_put(scene_id, loaded)
-        return loaded
-
-
-# ----------------------------
-# Old-fashion Dataset: Normal predictor
-# ----------------------------
-class NormalPredictorDataset(Dataset):
-    """
-    Samples (X, Y) windows from NO-LEAK scenarios, with no constraint on the temporal interval between adjacent samples.
-    - X uses sensors.csv (noisy) + time features
-    - Y uses sensors_gt.csv (true) at t+1 (or horizon H)
-    """
-    def __init__(
-        self,
-        normal_root: str | Path,
-        l_in_steps: int = 36,
-        horizon_steps: int = 1,
-        steps_per_epoch: int = 50000,
-        seed: int = 42,
+    @classmethod
+    def from_manifest(
+        cls,
+        data_root: str | Path,
+        *,
+        manifest_name: str = "manifest.jsonl",
         sensor_ids: Optional[Sequence[str]] = None,
         standardizer: Optional[SensorStandardizer] = None,
-        cache_size: int = 32,
+        step_min: int = 5,
+        q0: float = 1e-6,
+        max_scenes: Optional[int] = None,
+    ) -> "PredictorScenarioCorpus":
+        rows = _load_manifest_with_root(data_root, manifest_name=manifest_name)
+        if max_scenes is not None:
+            rows = rows[: int(max_scenes)]
+        return cls(rows, sensor_ids=sensor_ids, standardizer=standardizer, step_min=step_min, q0=q0)
+
+    @classmethod
+    def from_observation_csv(
+        cls,
+        csv_path: str | Path,
+        *,
+        sensor_ids: Optional[Sequence[str]] = None,
+        standardizer: Optional[SensorStandardizer] = None,
+        step_min: int = 5,
+        target_mode: str = "raw",
+        smooth_window_steps: int = 5,
+        stable_intervals: Optional[Sequence[Tuple[Any, Any]]] = None,
+        scene_uid: Optional[str] = None,
+        scenario_id: Optional[str] = None,
+    ) -> "PredictorScenarioCorpus":
+        """Build a corpus from one historical observation CSV.
+
+        Args:
+            target_mode: "raw" uses the same observation as target. "smooth" uses a centered rolling mean as target to reduce sensor noise during calibration.
+            stable_intervals: optional list of (start, end) timestamps. Dataset sampling
+                will only draw stable samples whose target time and input window are inside these intervals.
+        """
+        csv_path = Path(csv_path)
+        df = pd.read_csv(csv_path, index_col=0, parse_dates=True)
+        if sensor_ids is None:
+            sensor_ids = [str(c) for c in df.columns]
+        df = _ensure_sensor_order(df, sensor_ids)
+        timestamps = pd.DatetimeIndex(df.index)
+        observed = df.to_numpy(dtype=np.float32, copy=True)
+        mode = str(target_mode).lower()
+        if mode == "raw":
+            target = observed.copy()
+        elif mode == "smooth":
+            win = max(1, int(smooth_window_steps))
+            target_df = df.rolling(window=win, center=True, min_periods=1).mean()
+            target = target_df.to_numpy(dtype=np.float32, copy=True)
+        else:
+            raise ValueError(f"Unknown target_mode={target_mode}; expected raw or smooth")
+
+        obj = cls.__new__(cls)
+        obj._init_empty(sensor_ids=sensor_ids, standardizer=standardizer, step_min=step_min, q0=1e-6)
+        if standardizer is not None:
+            observed = standardizer.transform(observed).astype(np.float32, copy=False)
+            target = standardizer.transform(target).astype(np.float32, copy=False)
+        stable_mask = _build_stable_mask(timestamps, stable_intervals)
+        uid = str(scene_uid or csv_path.stem)
+        sid = str(scenario_id or uid)
+        obj._add_scene(
+            scenario_id=sid,
+            known_state_scenario_id="",
+            observed_scenario_id=sid,
+            scene_uid=uid,
+            source="observation",
+            split="",
+            data_root=str(csv_path.parent),
+            timestamps=timestamps,
+            observed=observed,
+            known_state=target,
+            observed_gt=None,
+            known_state_gt=None,
+            observed_leak_flow=None,
+            known_state_leak_flow=None,
+            first_activation=None,
+            onset_pipe_id=None,
+            known_pipe_ids=[],
+            state_id="observation",
+            meta={
+                "csv_path": str(csv_path),
+                "target_mode": mode,
+                "smooth_window_steps": int(smooth_window_steps),
+                "stable_intervals": stable_intervals,
+            },
+            stable_mask=stable_mask,
+        )
+        return obj
+
+    def _init_empty(
+        self,
+        *,
+        sensor_ids: Sequence[str],
+        standardizer: Optional[SensorStandardizer],
+        step_min: int,
+        q0: float,
+    ) -> None:
+        self.sensor_ids = [str(s) for s in sensor_ids]
+        self.standardizer = standardizer
+        self.step_min = int(step_min)
+        self.q0 = float(q0)
+
+        self.scene_ids: List[str] = []
+        self.scene_uid_list: List[str] = []
+        self.scene_uid_to_idx: Dict[str, int] = {}
+        self.scene_source: List[str] = []
+        self.scene_split: List[str] = []
+        self.scene_data_root: List[str] = []
+        self.known_state_scenario_ids: List[str] = []
+        self.observed_scenario_ids: List[str] = []
+        self.scene_timestamps: List[pd.DatetimeIndex] = []
+        self.time_feat_list: List[np.ndarray] = []
+
+        self.observed_list: List[np.ndarray] = []
+        self.known_state_list: List[np.ndarray] = []
+        self.observed_gt_list: List[Optional[np.ndarray]] = []
+        self.known_state_gt_list: List[Optional[np.ndarray]] = []
+        self.observed_leak_flow_list: List[Optional[np.ndarray]] = []
+        self.known_state_leak_flow_list: List[Optional[np.ndarray]] = []
+        self.stable_mask_list: List[Optional[np.ndarray]] = []
+
+        self.scene_first_activation: List[Optional[int]] = []
+        self.scene_onset_pipe_ids: List[Optional[str]] = []
+        self.scene_known_pipe_ids: List[List[str]] = []
+        self.scene_state_ids: List[str] = []
+        self.scene_meta: List[Dict[str, Any]] = []
+
+    def _load_simulation_rows(self, scene_rows: Sequence[Dict[str, Any]]) -> None:
+        seen_scene_keys: set[str] = set()
+        h5_handles: Dict[str, Any] = {}
+        try:
+            for r in scene_rows:
+                scene_uid = _require_scene_uid(r)
+                if scene_uid in seen_scene_keys:
+                    continue
+                seen_scene_keys.add(scene_uid)
+
+                h5_path = _require_h5_full_path(r)
+                h5_key = str(h5_path)
+                if h5_key not in h5_handles:
+                    h5_handles[h5_key] = h5py.File(str(h5_path), "r")
+                h5 = h5_handles[h5_key]
+                group_idx = int(r["h5_group_index"])
+
+                observed = _load_flat_timeseries_from_h5(h5, "observed_sensors", group_idx)
+                known_state = _load_flat_timeseries_from_h5(h5, "known_state_sensors", group_idx)
+                observed_gt = _load_flat_timeseries_from_h5(h5, "observed_sensors_gt", group_idx)
+                known_state_gt = _load_flat_timeseries_from_h5(h5, "known_state_sensors_gt", group_idx)
+                observed_flow = _load_flat_timeseries_from_h5(h5, "observed_leak_flow_m3h", group_idx)
+                known_flow = _load_flat_timeseries_from_h5(h5, "known_state_leak_flow_m3h", group_idx)
+                required = {"observed_sensors": observed, "known_state_sensors": known_state}
+                missing = [k for k, v in required.items() if v is None]
+                if missing:
+                    raise ValueError(f"Missing required predictor HDF5 entries for group_idx={group_idx}: {missing}")
+
+                T = int(observed["values"].shape[0])
+                for name, ent in {
+                    "known_state_sensors": known_state,
+                    "observed_sensors_gt": observed_gt,
+                    "known_state_sensors_gt": known_state_gt,
+                    "observed_leak_flow_m3h": observed_flow,
+                    "known_state_leak_flow_m3h": known_flow,
+                }.items():
+                    if ent is None:
+                        continue
+                    if int(ent["values"].shape[0]) != T:
+                        raise ValueError(f"Length mismatch for group_idx={group_idx}: {name}={ent['values'].shape[0]} vs observed_sensors={T}")
+                    if not np.array_equal(ent["timestamps_ns"], observed["timestamps_ns"]):
+                        raise ValueError(f"Timestamp mismatch for group_idx={group_idx}: {name} vs observed_sensors")
+
+                obs_arr = _reorder_matrix_columns_np(observed["values"], observed["columns"], self.sensor_ids, what="observed_sensors")
+                ks_arr = _reorder_matrix_columns_np(known_state["values"], known_state["columns"], self.sensor_ids, what="known_state_sensors")
+                obs_gt_arr = None if observed_gt is None else _reorder_matrix_columns_np(observed_gt["values"], observed_gt["columns"], self.sensor_ids, what="observed_sensors_gt")
+                ks_gt_arr = None if known_state_gt is None else _reorder_matrix_columns_np(known_state_gt["values"], known_state_gt["columns"], self.sensor_ids, what="known_state_sensors_gt")
+
+                if self.standardizer is not None:
+                    obs_arr = self.standardizer.transform(obs_arr).astype(np.float32, copy=False)
+                    ks_arr = self.standardizer.transform(ks_arr).astype(np.float32, copy=False)
+                    if obs_gt_arr is not None:
+                        obs_gt_arr = self.standardizer.transform(obs_gt_arr).astype(np.float32, copy=False)
+                    if ks_gt_arr is not None:
+                        ks_gt_arr = self.standardizer.transform(ks_gt_arr).astype(np.float32, copy=False)
+
+                obs_flow_arr = None if observed_flow is None else np.asarray(observed_flow["values"], dtype=np.float32)
+                known_flow_arr = None if known_flow is None else np.asarray(known_flow["values"], dtype=np.float32)
+
+                onset_pipe_id = None if r.get("onset_pipe_id") is None else str(r.get("onset_pipe_id"))
+                first_activation: Optional[int] = None
+                if onset_pipe_id is not None and obs_flow_arr is not None and observed_flow is not None:
+                    flow_cols = [str(c) for c in observed_flow.get("columns", [])]
+                    if onset_pipe_id in flow_cols:
+                        q = obs_flow_arr[:, flow_cols.index(onset_pipe_id)]
+                        active = np.asarray(q > self.q0, dtype=np.bool_)
+                        if np.any(active):
+                            first_activation = int(np.argmax(active))
+
+                timestamps = pd.to_datetime(np.asarray(observed["timestamps_ns"], dtype=np.int64))  # type: ignore[index]
+                meta_obj: Dict[str, Any] = {}
+                # Prefer generation-time group metadata if present in HDF5, otherwise use manifest row.
+                if "group_meta_json" in h5:
+                    try:
+                        meta_obj = json.loads(_decode_h5_str(h5["group_meta_json"][group_idx]))
+                    except Exception:
+                        meta_obj = {}
+                if not meta_obj:
+                    meta_obj = dict(r)
+
+                self._add_scene(
+                    scenario_id=str(r.get("observed_scenario_id", scene_uid)),
+                    known_state_scenario_id=str(r.get("known_state_scenario_id", "")),
+                    observed_scenario_id=str(r.get("observed_scenario_id", scene_uid)),
+                    scene_uid=scene_uid,
+                    source="simulation",
+                    split=str(r.get("split", "")),
+                    data_root=str(r.get("data_root", "")),
+                    timestamps=pd.DatetimeIndex(timestamps),
+                    observed=obs_arr,
+                    known_state=ks_arr,
+                    observed_gt=obs_gt_arr,
+                    known_state_gt=ks_gt_arr,
+                    observed_leak_flow=obs_flow_arr,
+                    known_state_leak_flow=known_flow_arr,
+                    first_activation=first_activation,
+                    onset_pipe_id=onset_pipe_id,
+                    known_pipe_ids=[str(x) for x in r.get("known_pipe_ids", [])],
+                    state_id=str(r.get("state_id", meta_obj.get("state_id", ""))),
+                    meta=meta_obj,
+                    stable_mask=None,
+                )
+        finally:
+            for h5 in h5_handles.values():
+                try:
+                    h5.close()
+                except Exception:
+                    pass
+
+    def _add_scene(
+        self,
+        *,
+        scenario_id: str,
+        known_state_scenario_id: str,
+        observed_scenario_id: str,
+        scene_uid: str,
+        source: str,
+        split: str,
+        data_root: str,
+        timestamps: pd.DatetimeIndex,
+        observed: np.ndarray,
+        known_state: np.ndarray,
+        observed_gt: Optional[np.ndarray],
+        known_state_gt: Optional[np.ndarray],
+        observed_leak_flow: Optional[np.ndarray],
+        known_state_leak_flow: Optional[np.ndarray],
+        first_activation: Optional[int],
+        onset_pipe_id: Optional[str],
+        known_pipe_ids: Sequence[str],
+        state_id: str,
+        meta: Dict[str, Any],
+        stable_mask: Optional[np.ndarray],
+    ) -> None:
+        if observed.shape != known_state.shape:
+            raise ValueError(f"observed and known_state shape mismatch: {observed.shape} vs {known_state.shape}")
+        if observed.ndim != 2:
+            raise ValueError(f"observed must be 2D [T,N], got shape={observed.shape}")
+        T = int(observed.shape[0])
+        if len(timestamps) != T:
+            raise ValueError(f"Timestamp length mismatch: len={len(timestamps)}, T={T}")
+        if stable_mask is not None and int(stable_mask.shape[0]) != T:
+            raise ValueError(f"stable_mask length mismatch: {stable_mask.shape[0]} vs T={T}")
+        if observed_gt is not None and observed_gt.shape != observed.shape:
+            raise ValueError(f"observed_gt shape mismatch: {observed_gt.shape} vs {observed.shape}")
+        if known_state_gt is not None and known_state_gt.shape != observed.shape:
+            raise ValueError(f"known_state_gt shape mismatch: {known_state_gt.shape} vs {observed.shape}")
+
+        idx = len(self.scene_ids)
+        self.scene_ids.append(str(scenario_id))
+        self.scene_uid_list.append(str(scene_uid))
+        self.scene_uid_to_idx[str(scene_uid)] = idx
+        self.scene_source.append(str(source))
+        self.scene_split.append(str(split))
+        self.scene_data_root.append(str(data_root))
+        self.known_state_scenario_ids.append(str(known_state_scenario_id))
+        self.observed_scenario_ids.append(str(observed_scenario_id))
+        self.scene_timestamps.append(pd.DatetimeIndex(timestamps))
+        self.time_feat_list.append(np.ascontiguousarray(make_time_features(pd.DatetimeIndex(timestamps))))
+        self.observed_list.append(np.ascontiguousarray(observed.astype(np.float32, copy=False)))
+        self.known_state_list.append(np.ascontiguousarray(known_state.astype(np.float32, copy=False)))
+        self.observed_gt_list.append(None if observed_gt is None else np.ascontiguousarray(observed_gt.astype(np.float32, copy=False)))
+        self.known_state_gt_list.append(None if known_state_gt is None else np.ascontiguousarray(known_state_gt.astype(np.float32, copy=False)))
+        self.observed_leak_flow_list.append(None if observed_leak_flow is None else np.ascontiguousarray(observed_leak_flow.astype(np.float32, copy=False)))
+        self.known_state_leak_flow_list.append(None if known_state_leak_flow is None else np.ascontiguousarray(known_state_leak_flow.astype(np.float32, copy=False)))
+        self.stable_mask_list.append(None if stable_mask is None else np.ascontiguousarray(stable_mask.astype(np.bool_, copy=False)))
+        self.scene_first_activation.append(None if first_activation is None else int(first_activation))
+        self.scene_onset_pipe_ids.append(None if onset_pipe_id is None else str(onset_pipe_id))
+        self.scene_known_pipe_ids.append([str(x) for x in known_pipe_ids])
+        self.scene_state_ids.append(str(state_id))
+        self.scene_meta.append(dict(meta))
+
+    def get_sensor_node_ids(self) -> List[str]:
+        return list(self.sensor_ids)
+
+    def scene_idx_from_rows(self, rows: Sequence[Dict[str, Any]]) -> List[int]:
+        out: List[int] = []
+        for r in rows:
+            key = _require_scene_uid(r)
+            if key not in self.scene_uid_to_idx:
+                raise KeyError(f"scene row not found in predictor corpus: scene_uid={key}")
+            out.append(int(self.scene_uid_to_idx[key]))
+        return out
+
+    def get_scene_arrays(self, scene_idx: int) -> Dict[str, Any]:
+        return {
+            "scenario_id": self.scene_ids[scene_idx],
+            "known_state_scenario_id": self.known_state_scenario_ids[scene_idx],
+            "observed_scenario_id": self.observed_scenario_ids[scene_idx],
+            "scene_uid": self.scene_uid_list[scene_idx],
+            "source": self.scene_source[scene_idx],
+            "split": self.scene_split[scene_idx],
+            "data_root": self.scene_data_root[scene_idx],
+            "timestamps": self.scene_timestamps[scene_idx],
+            "time_feat": self.time_feat_list[scene_idx],
+            "observed": self.observed_list[scene_idx],
+            "known_state": self.known_state_list[scene_idx],
+            "observed_gt": self.observed_gt_list[scene_idx],
+            "known_state_gt": self.known_state_gt_list[scene_idx],
+            "observed_leak_flow": self.observed_leak_flow_list[scene_idx],
+            "known_state_leak_flow": self.known_state_leak_flow_list[scene_idx],
+            "first_activation": self.scene_first_activation[scene_idx],
+            "onset_pipe_id": self.scene_onset_pipe_ids[scene_idx],
+            "known_pipe_ids": list(self.scene_known_pipe_ids[scene_idx]),
+            "state_id": self.scene_state_ids[scene_idx],
+            "stable_mask": self.stable_mask_list[scene_idx],
+            "meta": dict(self.scene_meta[scene_idx]),
+        }
+
+
+class PredictorWindowDataset(Dataset):
+    """Window-level dataset for state-adaptive Predictor training.
+
+    The target time index ``t`` uses:
+        x_hist = input_source[t-window_steps:t]
+        y      = target_source[t]
+
+    Simulation scenes are explicitly bucketed into:
+      - clean: input and target are before onset.
+      - cross_onset: input window crosses onset, with after-onset proportion <= max_onset_ratio.
+
+    Observation scenes are bucketed as:
+      - stable: samples selected from stable intervals if provided.
+    """
+
+    def __init__(
+        self,
+        corpus: PredictorScenarioCorpus,
+        scene_indices: Sequence[int],
+        *,
+        window_steps: int = 36,
+        train_mode: bool = True,
+        bucket_samples_per_scene: Optional[Dict[str, int]] = None,
+        max_onset_ratio: float = 1.0,
+        eval_stride: int = 1,
+        input_source: str = "observed",
+        target_source: str = "known_state",
+        seed: int = 42,
     ) -> None:
         super().__init__()
-        self.normal_root = Path(normal_root)
-        self.l_in = int(l_in_steps)
-        self.h = int(horizon_steps)
-        self.steps_per_epoch = int(steps_per_epoch)
+        self.corpus = corpus
+        self.scene_indices = [int(x) for x in scene_indices]
+        self.window_steps = int(window_steps)
+        if self.window_steps <= 0:
+            raise ValueError("window_steps must be positive")
+        self.train_mode = bool(train_mode)
+        if bucket_samples_per_scene is None:
+            bucket_samples_per_scene = {"clean": 1, "cross_onset": 1, "stable": 1}
+        self.bucket_samples_per_scene = {str(k): int(v) for k, v in bucket_samples_per_scene.items() if int(v) > 0}
+        valid_buckets = set(_PREDICTOR_BUCKET_TO_CODE.keys())
+        bad = [k for k in self.bucket_samples_per_scene if k not in valid_buckets]
+        if bad:
+            raise ValueError(f"Unknown predictor buckets: {bad}; valid={sorted(valid_buckets)}")
+        if self.train_mode and not self.bucket_samples_per_scene:
+            raise ValueError("At least one positive bucket_samples_per_scene entry is required in train_mode")
+        self.max_onset_ratio = float(max_onset_ratio)
+        if not (0.0 <= self.max_onset_ratio <= 1.0):
+            raise ValueError("max_onset_ratio must be in [0, 1]")
+        self.eval_stride = int(eval_stride)
+        if self.eval_stride <= 0:
+            raise ValueError("eval_stride must be >= 1")
+        self.input_source = str(input_source)
+        self.target_source = str(target_source)
         self.seed = int(seed)
 
-        manifest = _filter_ok(_read_manifest_jsonl(self.normal_root / "manifest.jsonl"))
-        self.scene_ids = [r["window_id"] for r in manifest]
-        self.store = ScenarioStore(self.normal_root, sensor_ids=sensor_ids, standardizer=standardizer, cache_size=cache_size)
-        
-        self._sensor_ids = self.store.get(self.scene_ids[0]).sensor_ids # Preload first scene to obtain sensor_ids
+        allowed_sources = {"observed", "observed_gt", "known_state", "known_state_gt"}
+        if self.input_source not in allowed_sources:
+            raise ValueError(f"Unknown input_source={self.input_source}; valid={sorted(allowed_sources)}")
+        if self.target_source not in allowed_sources:
+            raise ValueError(f"Unknown target_source={self.target_source}; valid={sorted(allowed_sources)}")
 
-    def get_sensor_node_ids(self):
-        return self._sensor_ids
+        self.plan_scene_idx: np.ndarray
+        self.plan_t: np.ndarray
+        self.plan_bucket: np.ndarray
+        if self.train_mode:
+            self.resample_epoch(self.seed)
+        else:
+            self._build_eval_plan()
+
+    def get_sensor_node_ids(self) -> List[str]:
+        return self.corpus.get_sensor_node_ids()
+
+    def _get_array(self, meta: Dict[str, Any], key: str) -> np.ndarray:
+        arr = meta.get(key)
+        if arr is None:
+            raise ValueError(f"Requested {key}, but it is not available for scene_uid={meta.get('scene_uid')}")
+        return np.asarray(arr, dtype=np.float32)
+
+    def _candidate_times_by_bucket(self, meta: Dict[str, Any]) -> Dict[str, np.ndarray]:
+        T = int(meta["observed"].shape[0])
+        min_t = self.window_steps
+        if T <= min_t:
+            return {"clean": np.asarray([], dtype=np.int64), "cross_onset": np.asarray([], dtype=np.int64), "stable": np.asarray([], dtype=np.int64)}
+
+        source = str(meta.get("source", "simulation"))
+        all_t = np.arange(min_t, T, dtype=np.int64)
+        if source == "observation":
+            stable_mask = meta.get("stable_mask")
+            if stable_mask is None:
+                return {"stable": all_t, "clean": np.asarray([], dtype=np.int64), "cross_onset": np.asarray([], dtype=np.int64)}
+            stable_mask = np.asarray(stable_mask, dtype=np.bool_)
+            keep: List[int] = []
+            for t in all_t.tolist():
+                # Require the whole input window and target time to lie in stable intervals.
+                if bool(np.all(stable_mask[t - self.window_steps: t + 1])):
+                    keep.append(int(t))
+            return {"stable": np.asarray(keep, dtype=np.int64), "clean": np.asarray([], dtype=np.int64), "cross_onset": np.asarray([], dtype=np.int64)}
+
+        tau = meta.get("first_activation")
+        if tau is None:
+            return {"clean": all_t, "cross_onset": np.asarray([], dtype=np.int64), "stable": np.asarray([], dtype=np.int64)}
+        tau = int(tau)
+        clean = all_t[all_t < tau]
+
+        cross: List[int] = []
+        L = int(self.window_steps)
+        for t in all_t.tolist():
+            # Input window is [t-L, ..., t-1], target is t.
+            # cross_onset if onset is inside the input/target span but the input window is not fully after onset.
+            if (t - L) < tau <= t:
+                after_steps = max(0, int(t) - tau)
+                if (float(after_steps) / float(L)) <= self.max_onset_ratio:
+                    cross.append(int(t))
+        return {"clean": clean.astype(np.int64, copy=False), "cross_onset": np.asarray(cross, dtype=np.int64), "stable": np.asarray([], dtype=np.int64)}
+
+    def _append_items(self, items_scene: List[int], items_t: List[int], items_bucket: List[int], scene_idx: int, bucket: str, times: Sequence[int]) -> None:
+        code = int(_PREDICTOR_BUCKET_TO_CODE[bucket])
+        for t in times:
+            items_scene.append(int(scene_idx))
+            items_t.append(int(t))
+            items_bucket.append(code)
+
+    def resample_epoch(self, seed: Optional[int] = None) -> None:
+        if not self.train_mode:
+            return
+        rng = np.random.default_rng(self.seed if seed is None else int(seed))
+        items_scene: List[int] = []
+        items_t: List[int] = []
+        items_bucket: List[int] = []
+
+        scene_ids = list(self.scene_indices)
+        rng.shuffle(scene_ids)
+        for scene_idx in scene_ids:
+            meta = self.corpus.get_scene_arrays(scene_idx)
+            cand_by_bucket = self._candidate_times_by_bucket(meta)
+            for bucket, n in self.bucket_samples_per_scene.items():
+                cand = cand_by_bucket.get(bucket, np.asarray([], dtype=np.int64))
+                if cand.size <= 0:
+                    continue
+                replace = bool(cand.size < int(n))
+                sel = rng.choice(cand, size=int(n), replace=replace)
+                self._append_items(items_scene, items_t, items_bucket, int(scene_idx), bucket, np.sort(sel).tolist())
+
+        self.plan_scene_idx = np.asarray(items_scene, dtype=np.int32)
+        self.plan_t = np.asarray(items_t, dtype=np.int32)
+        self.plan_bucket = np.asarray(items_bucket, dtype=np.int8)
+
+    def _build_eval_plan(self) -> None:
+        items_scene: List[int] = []
+        items_t: List[int] = []
+        items_bucket: List[int] = []
+        for scene_idx in self.scene_indices:
+            meta = self.corpus.get_scene_arrays(scene_idx)
+            cand_by_bucket = self._candidate_times_by_bucket(meta)
+            for bucket in ("clean", "cross_onset", "stable"):
+                cand = cand_by_bucket.get(bucket, np.asarray([], dtype=np.int64))
+                sel = cand[:: self.eval_stride]
+                self._append_items(items_scene, items_t, items_bucket, int(scene_idx), bucket, sel.tolist())
+        self.plan_scene_idx = np.asarray(items_scene, dtype=np.int32)
+        self.plan_t = np.asarray(items_t, dtype=np.int32)
+        self.plan_bucket = np.asarray(items_bucket, dtype=np.int8)
 
     def __len__(self) -> int:
-        return self.steps_per_epoch
+        return int(self.plan_scene_idx.shape[0])
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
-        rng = np.random.default_rng(self.seed + idx)
+        scene_idx = int(self.plan_scene_idx[idx])
+        t = int(self.plan_t[idx])
+        bucket_code = int(self.plan_bucket[idx])
+        bucket = _PREDICTOR_CODE_TO_BUCKET[bucket_code]
+        meta = self.corpus.get_scene_arrays(scene_idx)
 
-        scene_id = rng.choice(self.scene_ids)
-        data = self.store.get(scene_id)
-        T = data.noisy.shape[0]
+        x_arr = self._get_array(meta, self.input_source)
+        y_arr = self._get_array(meta, self.target_source)
+        sl = slice(t - self.window_steps, t)
+        x_hist = x_arr[sl]
+        if int(x_hist.shape[0]) != int(self.window_steps):
+            raise ValueError(f"Window length mismatch for scene_idx={scene_idx}, t={t}: got {x_hist.shape[0]}, expect {self.window_steps}")
+        y = y_arr[t]
+        time_feat = np.asarray(meta["time_feat"], dtype=np.float32)
+        time_hist = time_feat[sl]
+        time_target = time_feat[t]
 
-        # choose t such that input uses [t-l_in+1..t] and target uses [t+1..t+h]
-        t_min = self.l_in - 1
-        t_max = T - self.h - 1
-        if t_max < t_min:
-            raise ValueError(f"Scene too short for l_in={self.l_in}, h={self.h}: {scene_id} (T={T})")
-
-        t = int(rng.integers(t_min, t_max + 1))
-
-        x = data.noisy[t - self.l_in + 1 : t + 1] # (L, S)
-        x_tf = data.time_feat[t - self.l_in + 1 : t + 1] # (L, 9)
-        y = data.gt[t + 1 : t + 1 + self.h] # (H, S)
+        first_activation = meta.get("first_activation")
+        first_activation_t = "" if first_activation is None else str(meta["timestamps"][int(first_activation)])
+        after_onset_ratio = 0.0
+        if first_activation is not None and bucket == "cross_onset":
+            after_onset_ratio = float(max(0, int(t) - int(first_activation))) / float(self.window_steps)
 
         sample = {
-            "scene_id": scene_id,
-            "t": str(data.timestamps[t]),
-            "x": torch.from_numpy(x),
-            "x_time": torch.from_numpy(x_tf),
-            "y": torch.from_numpy(y),
+            "scenario_id": str(meta["scenario_id"]),
+            "known_state_scenario_id": str(meta["known_state_scenario_id"]),
+            "observed_scenario_id": str(meta["observed_scenario_id"]),
+            "scene_uid": str(meta["scene_uid"]),
+            "source": str(meta["source"]),
+            "split": str(meta["split"]),
+            "state_id": str(meta.get("state_id", "")),
+            "bucket": bucket,
+            "sample_type": bucket,
+            "t": str(meta["timestamps"][t]),
+            "t_idx": torch.tensor(t, dtype=torch.long),
+            "first_activation_t": first_activation_t,
+            "first_activation_idx": torch.tensor(-1 if first_activation is None else int(first_activation), dtype=torch.long),
+            "onset_pipe_id": "" if meta.get("onset_pipe_id") is None else str(meta.get("onset_pipe_id")),
+            "known_pipe_ids": list(meta.get("known_pipe_ids", [])),
+            "x_hist": torch.from_numpy(np.ascontiguousarray(x_hist.astype(np.float32, copy=False))),
+            "y": torch.from_numpy(np.ascontiguousarray(y.astype(np.float32, copy=False))),
+            "time_hist": torch.from_numpy(np.ascontiguousarray(time_hist.astype(np.float32, copy=False))),
+            "time_target": torch.from_numpy(np.ascontiguousarray(time_target.astype(np.float32, copy=False))),
+            "window_steps": int(self.window_steps),
+            "input_source": self.input_source,
+            "target_source": self.target_source,
+            "max_onset_ratio": torch.tensor(self.max_onset_ratio, dtype=torch.float32),
+            "after_onset_ratio": torch.tensor(after_onset_ratio, dtype=torch.float32),
         }
-        return sample
 
-    
+        # Optional diagnostics for analysis. They are present only when available.
+        obs_flow = meta.get("observed_leak_flow")
+        if obs_flow is not None:
+            obs_flow_arr = np.asarray(obs_flow, dtype=np.float32)
+            if obs_flow_arr.ndim == 2 and 0 <= t < obs_flow_arr.shape[0]:
+                sample["observed_leak_flow_t"] = torch.from_numpy(np.ascontiguousarray(obs_flow_arr[t].astype(np.float32, copy=False)))
+        return sample
