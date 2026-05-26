@@ -65,45 +65,80 @@ class SensorStandardizer:
     def inverse_transform(self, x: np.ndarray) -> np.ndarray:
         return (x * self.std) + self.mean
 
-def compute_sensor_stats_from_normal(
-    normal_root: str | Path,
+def compute_sensor_stats(
+    data_root: str | Path,
     sensor_ids: Optional[Sequence[str]] = None,
-    use_gt: bool = True,
+    *,
+    manifest_name: str = "manifest.jsonl",
+    source: str = "known_state_gt",
+    fallback_source: str = "known_state",
     max_scenes: Optional[int] = None,
 ) -> SensorStandardizer:
-    """Compute per-sensor mean/std from NO-LEAK data (sensors_gt.csv)"""
-    
-    normal_root = Path(normal_root)
-    manifest = _filter_ok(_read_manifest_jsonl(normal_root / "manifest.jsonl"))
-    if max_scenes is not None:
-        manifest = manifest[:max_scenes]
+    """Compute per-sensor mean/std from predictor HDF5 shards."""
 
-    # Determine sensor order
+    data_root = Path(data_root)
+    rows = _load_manifest_with_root(data_root, manifest_name=manifest_name)
+    if max_scenes is not None:
+        rows = rows[: int(max_scenes)]
+    if not rows:
+        raise ValueError(f"No valid rows found in {data_root / manifest_name}")
+
+    prefix_map = {
+        "known_state_gt": "known_state_sensors_gt",
+        "known_state": "known_state_sensors",
+        "observed_gt": "observed_sensors_gt",
+        "observed": "observed_sensors",
+    }
+    if source not in prefix_map:
+        raise ValueError(f"Unknown source={source}; valid={sorted(prefix_map)}")
+    if fallback_source not in prefix_map:
+        raise ValueError(f"Unknown fallback_source={fallback_source}; valid={sorted(prefix_map)}")
+
+    preferred_prefix = prefix_map[source]
+    fallback_prefix = prefix_map[fallback_source]
+
     if sensor_ids is None:
-        first_id = manifest[0]["window_id"]
-        df0 = pd.read_csv(normal_root / first_id / ("sensors_gt.csv" if use_gt else "sensors.csv"), index_col=0, parse_dates=True)
-        sensor_ids = list(df0.columns)
+        sensor_ids = _infer_sensor_ids_from_predictor_rows(rows)
+    sensor_ids = [str(s) for s in sensor_ids]
 
     s = len(sensor_ids)
     sum_ = np.zeros((s,), dtype=np.float64)
     sumsq = np.zeros((s,), dtype=np.float64)
     count = 0
+    h5_handles: Dict[str, Any] = {}
+    try:
+        for r in rows:
+            h5_path = _require_h5_full_path(r)
+            h5_key = str(h5_path)
+            if h5_key not in h5_handles:
+                h5_handles[h5_key] = h5py.File(str(h5_path), "r")
+            h5 = h5_handles[h5_key]
+            group_idx = int(r["h5_group_index"])
 
-    for row in manifest:
-        wid = row["window_id"]
-        fpath = normal_root / wid / ("sensors_gt.csv" if use_gt else "sensors.csv")
-        df = pd.read_csv(fpath, index_col=0, parse_dates=True)
-        df = _ensure_sensor_order(df, sensor_ids)
-        x = df.to_numpy(dtype=np.float64)
-        sum_ += x.sum(axis=0)
-        sumsq += (x * x).sum(axis=0)
-        count += x.shape[0]
+            ent = _load_flat_timeseries_from_h5(h5, preferred_prefix, group_idx)
+            if ent is None:
+                ent = _load_flat_timeseries_from_h5(h5, fallback_prefix, group_idx)
+            if ent is None:
+                raise ValueError(f"Neither {preferred_prefix} nor {fallback_prefix} is available for h5={h5_path}, group_idx={group_idx}")
+            x = _reorder_matrix_columns_np(ent["values"], ent["columns"], sensor_ids, what=f"stats:{preferred_prefix}").astype(np.float64, copy=False)
+            sum_ += x.sum(axis=0)
+            sumsq += (x * x).sum(axis=0)
+            count += int(x.shape[0])
+    finally:
+        for h5 in h5_handles.values():
+            try:
+                h5.close()
+            except Exception:
+                pass
 
-    mean = (sum_ / max(count, 1)).astype(np.float32)
-    var = (sumsq / max(count, 1) - mean.astype(np.float64) ** 2).clip(min=1e-12)
+    if count <= 0:
+        raise ValueError(f"No samples found for computing predictor sensor stats under {data_root}")
+
+    mean = (sum_ / count).astype(np.float32)
+    var = (sumsq / count - mean.astype(np.float64) ** 2).clip(min=1e-12)
     std = np.sqrt(var).astype(np.float32)
-    std = np.maximum(std, 1e-3).astype(np.float32)  # avoid zero
-    return SensorStandardizer(mean=mean, std=std)
+    std = np.maximum(std, 1e-3).astype(np.float32)
+    return mean, std, sensor_ids
 
 
 # ----------------------------
@@ -714,8 +749,9 @@ class LeakWindowDataset(Dataset):
 # -----------------------------------------------------------------------------
 
 
-_PREDICTOR_BUCKET_TO_CODE = {"clean": 0, "cross_onset": 1, "stable": 2}
+_PREDICTOR_BUCKET_TO_CODE = {"clean": 0, "cross_onset": 1, "post_onset": 2, "stable": 3}
 _PREDICTOR_CODE_TO_BUCKET = {v: k for k, v in _PREDICTOR_BUCKET_TO_CODE.items()}
+_PREDICTOR_SAMPLING_BUCKETS = set(_PREDICTOR_BUCKET_TO_CODE.keys()) | {"onset"}
 
 
 def _decode_h5_str(x: Any) -> str:
@@ -1039,7 +1075,7 @@ class PredictorScenarioCorpus:
                         if np.any(active):
                             first_activation = int(np.argmax(active))
 
-                timestamps = pd.to_datetime(np.asarray(observed["timestamps_ns"], dtype=np.int64))  # type: ignore[index]
+                timestamps = pd.to_datetime(np.asarray(observed["timestamps_ns"], dtype=np.int64))
                 meta_obj: Dict[str, Any] = {}
                 # Prefer generation-time group metadata if present in HDF5, otherwise use manifest row.
                 if "group_meta_json" in h5:
@@ -1186,12 +1222,16 @@ class PredictorWindowDataset(Dataset):
         x_hist = input_source[t-window_steps:t]
         y      = target_source[t]
 
-    Simulation scenes are explicitly bucketed into:
-      - clean: input and target are before onset.
-      - cross_onset: input window crosses onset, with after-onset proportion <= max_onset_ratio.
+    Simulation scenes are explicitly bucketed by the input history window:
+      - clean: input window is fully before onset.
+      - cross_onset: input window crosses onset.
+      - post_onset: input window is fully after onset.
 
     Observation scenes are bucketed as:
       - stable: samples selected from stable intervals if provided.
+
+    For training-time sampling, bucket_samples_per_scene may also use the aggregate key "onset",
+    which samples from cross_onset + post_onset while preserving the returned fine-grained bucket label.
     """
 
     def __init__(
@@ -1202,7 +1242,6 @@ class PredictorWindowDataset(Dataset):
         window_steps: int = 36,
         train_mode: bool = True,
         bucket_samples_per_scene: Optional[Dict[str, int]] = None,
-        max_onset_ratio: float = 1.0,
         eval_stride: int = 1,
         input_source: str = "observed",
         target_source: str = "known_state",
@@ -1216,17 +1255,15 @@ class PredictorWindowDataset(Dataset):
             raise ValueError("window_steps must be positive")
         self.train_mode = bool(train_mode)
         if bucket_samples_per_scene is None:
-            bucket_samples_per_scene = {"clean": 1, "cross_onset": 1, "stable": 1}
+            bucket_samples_per_scene = {"clean": 1, "onset": 1, "stable": 1}
         self.bucket_samples_per_scene = {str(k): int(v) for k, v in bucket_samples_per_scene.items() if int(v) > 0}
-        valid_buckets = set(_PREDICTOR_BUCKET_TO_CODE.keys())
-        bad = [k for k in self.bucket_samples_per_scene if k not in valid_buckets]
+        bad = [k for k in self.bucket_samples_per_scene if k not in _PREDICTOR_SAMPLING_BUCKETS]
         if bad:
-            raise ValueError(f"Unknown predictor buckets: {bad}; valid={sorted(valid_buckets)}")
+            raise ValueError(f"Unknown predictor buckets: {bad}; valid={sorted(_PREDICTOR_SAMPLING_BUCKETS)}")
+        if "onset" in self.bucket_samples_per_scene and ("cross_onset" in self.bucket_samples_per_scene or "post_onset" in self.bucket_samples_per_scene):
+            raise ValueError("Use either aggregate bucket 'onset' or fine-grained buckets 'cross_onset'/'post_onset', not both")
         if self.train_mode and not self.bucket_samples_per_scene:
             raise ValueError("At least one positive bucket_samples_per_scene entry is required in train_mode")
-        self.max_onset_ratio = float(max_onset_ratio)
-        if not (0.0 <= self.max_onset_ratio <= 1.0):
-            raise ValueError("max_onset_ratio must be in [0, 1]")
         self.eval_stride = int(eval_stride)
         if self.eval_stride <= 0:
             raise ValueError("eval_stride must be >= 1")
@@ -1257,42 +1294,52 @@ class PredictorWindowDataset(Dataset):
             raise ValueError(f"Requested {key}, but it is not available for scene_uid={meta.get('scene_uid')}")
         return np.asarray(arr, dtype=np.float32)
 
+    def _empty_candidate_dict(self) -> Dict[str, np.ndarray]:
+        return {
+            "clean": np.asarray([], dtype=np.int64),
+            "cross_onset": np.asarray([], dtype=np.int64), "post_onset": np.asarray([], dtype=np.int64),
+            "stable": np.asarray([], dtype=np.int64),
+        }
+
     def _candidate_times_by_bucket(self, meta: Dict[str, Any]) -> Dict[str, np.ndarray]:
         T = int(meta["observed"].shape[0])
         min_t = self.window_steps
         if T <= min_t:
-            return {"clean": np.asarray([], dtype=np.int64), "cross_onset": np.asarray([], dtype=np.int64), "stable": np.asarray([], dtype=np.int64)}
+            return self._empty_candidate_dict()
 
         source = str(meta.get("source", "simulation"))
         all_t = np.arange(min_t, T, dtype=np.int64)
         if source == "observation":
+            out = self._empty_candidate_dict()
             stable_mask = meta.get("stable_mask")
             if stable_mask is None:
-                return {"stable": all_t, "clean": np.asarray([], dtype=np.int64), "cross_onset": np.asarray([], dtype=np.int64)}
+                out["stable"] = all_t
+                return out
             stable_mask = np.asarray(stable_mask, dtype=np.bool_)
             keep: List[int] = []
             for t in all_t.tolist():
                 # Require the whole input window and target time to lie in stable intervals.
                 if bool(np.all(stable_mask[t - self.window_steps: t + 1])):
                     keep.append(int(t))
-            return {"stable": np.asarray(keep, dtype=np.int64), "clean": np.asarray([], dtype=np.int64), "cross_onset": np.asarray([], dtype=np.int64)}
+            out["stable"] = np.asarray(keep, dtype=np.int64)
+            return out
 
+        out = self._empty_candidate_dict()
         tau = meta.get("first_activation")
         if tau is None:
-            return {"clean": all_t, "cross_onset": np.asarray([], dtype=np.int64), "stable": np.asarray([], dtype=np.int64)}
-        tau = int(tau)
-        clean = all_t[all_t < tau]
+            out["clean"] = all_t
+            return out
 
-        cross: List[int] = []
+        tau = int(tau)
         L = int(self.window_steps)
-        for t in all_t.tolist():
-            # Input window is [t-L, ..., t-1], target is t.
-            # cross_onset if onset is inside the input/target span but the input window is not fully after onset.
-            if (t - L) < tau <= t:
-                after_steps = max(0, int(t) - tau)
-                if (float(after_steps) / float(L)) <= self.max_onset_ratio:
-                    cross.append(int(t))
-        return {"clean": clean.astype(np.int64, copy=False), "cross_onset": np.asarray(cross, dtype=np.int64), "stable": np.asarray([], dtype=np.int64)}
+        # Input window is [t-L, ..., t-1], target is t.
+        # clean: input window is fully before onset. t == tau is clean-history.
+        # cross_onset: input window crosses onset.
+        # post_onset: input window is fully after onset.
+        out["clean"] = all_t[all_t <= tau].astype(np.int64, copy=False)
+        out["cross_onset"] = all_t[((all_t - L) < tau) & (tau < all_t)].astype(np.int64, copy=False)
+        out["post_onset"] = all_t[(all_t - L) >= tau].astype(np.int64, copy=False)
+        return out
 
     def _append_items(self, items_scene: List[int], items_t: List[int], items_bucket: List[int], scene_idx: int, bucket: str, times: Sequence[int]) -> None:
         code = int(_PREDICTOR_BUCKET_TO_CODE[bucket])
@@ -1315,6 +1362,19 @@ class PredictorWindowDataset(Dataset):
             meta = self.corpus.get_scene_arrays(scene_idx)
             cand_by_bucket = self._candidate_times_by_bucket(meta)
             for bucket, n in self.bucket_samples_per_scene.items():
+                if bucket == "onset":
+                    pairs: List[Tuple[str, int]] = []
+                    for fine_bucket in ("cross_onset", "post_onset"):
+                        pairs.extend((fine_bucket, int(t)) for t in cand_by_bucket.get(fine_bucket, np.asarray([], dtype=np.int64)).tolist())
+                    if not pairs:
+                        continue
+                    replace = bool(len(pairs) < int(n))
+                    sel_idx = rng.choice(len(pairs), size=int(n), replace=replace)
+                    for j in np.sort(np.asarray(sel_idx, dtype=np.int64)).tolist():
+                        fine_bucket, tt = pairs[int(j)]
+                        self._append_items(items_scene, items_t, items_bucket, int(scene_idx), fine_bucket, [int(tt)])
+                    continue
+
                 cand = cand_by_bucket.get(bucket, np.asarray([], dtype=np.int64))
                 if cand.size <= 0:
                     continue
@@ -1333,7 +1393,7 @@ class PredictorWindowDataset(Dataset):
         for scene_idx in self.scene_indices:
             meta = self.corpus.get_scene_arrays(scene_idx)
             cand_by_bucket = self._candidate_times_by_bucket(meta)
-            for bucket in ("clean", "cross_onset", "stable"):
+            for bucket in ("clean", "cross_onset", "post_onset", "stable"):
                 cand = cand_by_bucket.get(bucket, np.asarray([], dtype=np.int64))
                 sel = cand[:: self.eval_stride]
                 self._append_items(items_scene, items_t, items_bucket, int(scene_idx), bucket, sel.tolist())
@@ -1365,8 +1425,11 @@ class PredictorWindowDataset(Dataset):
         first_activation = meta.get("first_activation")
         first_activation_t = "" if first_activation is None else str(meta["timestamps"][int(first_activation)])
         after_onset_ratio = 0.0
-        if first_activation is not None and bucket == "cross_onset":
-            after_onset_ratio = float(max(0, int(t) - int(first_activation))) / float(self.window_steps)
+        if first_activation is not None and bucket in {"cross_onset", "post_onset"}:
+            tau = int(first_activation)
+            # Count samples in the input window [t-window_steps, ..., t-1] that are after onset.
+            after_steps = max(0, int(t) - max(int(t) - int(self.window_steps), tau))
+            after_onset_ratio = float(after_steps) / float(self.window_steps)
 
         sample = {
             "scenario_id": str(meta["scenario_id"]),
@@ -1391,7 +1454,6 @@ class PredictorWindowDataset(Dataset):
             "window_steps": int(self.window_steps),
             "input_source": self.input_source,
             "target_source": self.target_source,
-            "max_onset_ratio": torch.tensor(self.max_onset_ratio, dtype=torch.float32),
             "after_onset_ratio": torch.tensor(after_onset_ratio, dtype=torch.float32),
         }
 

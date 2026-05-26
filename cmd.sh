@@ -7,7 +7,7 @@
 #   --output_root data/simulate/L-TOWN-A/predictor/pretrain_normal_1200x1d \
 #   --n_scenarios 1200 \
 #   --onset_pipe_coverage_ratio 1.0 --onset_pipe_sample_mode random \
-#   --pre_list 1d --post_list 3h \
+#   --pre_list 1d --post_list 6h \
 #   --num_workers 20 \
 #   --seed 42 
 
@@ -55,7 +55,6 @@
 #   --eval_stride 8 --test_stride 8 \
 #   --select_metric success_at_300 \
 #   --epochs 10 --seed 42 --log_every 500
-
 # python -u scripts/train_detector.py \
 #   --data_root data/simulate/L-TOWN-A/leakage/single_sc36 \
 #   --predictor_ckpt results/L-TOWN-A/predictor_v1.ckpt \
@@ -69,3 +68,118 @@
 #   --eval_stride 8 --test_stride 8 \
 #   --select_metric severity_mae_m3h \
 #   --epochs 15 --seed 42 --log_every 500
+
+# python test.py \
+#   --data_root data/simulate/L-TOWN-A/predictor/pretrain_normal_1200x1d \
+#   --datasets_py src/datasets.py
+
+echo --------------------------------lambda_base=1.0--------------------------------
+python -u scripts/train_apt_predictor.py \
+  --data_path data/simulate/L-TOWN-A/predictor/pretrain_normal_1200x1d \
+  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --train_scene_count 1000 --val_scene_count 100 --test_scene_count 100 \
+  --train_samples_clean 64 --train_samples_cross_onset 16 --train_samples_post_onset 16 \
+  --eval_stride 4 \
+  --adapt_mode full \
+  --lambda_base 1.0 --lambda_corr 1e-4 --lambda_gate_clean 1e-2 \
+  --epochs 8 --seed 42 --log_every 100
+echo --------------------------------lambda_base=0.5--------------------------------
+python -u scripts/train_apt_predictor.py \
+  --data_path data/simulate/L-TOWN-A/predictor/pretrain_normal_1200x1d \
+  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --train_scene_count 1000 --val_scene_count 100 --test_scene_count 100 \
+  --train_samples_clean 64 --train_samples_cross_onset 16 --train_samples_post_onset 16 \
+  --eval_stride 4 \
+  --adapt_mode full \
+  --lambda_base 0.5 --lambda_corr 1e-4 --lambda_gate_clean 1e-2 \
+  --epochs 8 --seed 42 --quiet
+echo --------------------------------lambda_base=0.1--------------------------------
+python -u scripts/train_apt_predictor.py \
+  --data_path data/simulate/L-TOWN-A/predictor/pretrain_normal_1200x1d \
+  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --train_scene_count 1000 --val_scene_count 100 --test_scene_count 100 \
+  --train_samples_clean 64 --train_samples_cross_onset 16 --train_samples_post_onset 16 \
+  --eval_stride 4 \
+  --adapt_mode full \
+  --lambda_base 0.1 --lambda_corr 1e-4 --lambda_gate_clean 1e-2 \
+  --epochs 8 --seed 42 --quiet
+echo --------------------------------lambda_base=0.05--------------------------------
+python -u scripts/train_apt_predictor.py \
+  --data_path data/simulate/L-TOWN-A/predictor/pretrain_normal_1200x1d \
+  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --train_scene_count 1000 --val_scene_count 100 --test_scene_count 100 \
+  --train_samples_clean 64 --train_samples_cross_onset 16 --train_samples_post_onset 16 \
+  --eval_stride 4 \
+  --adapt_mode full \
+  --lambda_base 0.05 --lambda_corr 1e-4 --lambda_gate_clean 1e-2 \
+  --epochs 8 --seed 42 --quiet
+echo --------------------------------lambda_corr=1e-3--------------------------------
+python -u scripts/train_apt_predictor.py \
+  --data_path data/simulate/L-TOWN-A/predictor/pretrain_normal_1200x1d \
+  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --train_scene_count 1000 --val_scene_count 100 --test_scene_count 100 \
+  --train_samples_clean 64 --train_samples_cross_onset 16 --train_samples_post_onset 16 \
+  --eval_stride 4 \
+  --adapt_mode full \
+  --lambda_base 0.2 --lambda_corr 1e-3 --lambda_gate_clean 1e-2 \
+  --epochs 8 --seed 42 --quiet
+echo --------------------------------lambda_corr=1e-2--------------------------------
+python -u scripts/train_apt_predictor.py \
+  --data_path data/simulate/L-TOWN-A/predictor/pretrain_normal_1200x1d \
+  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --train_scene_count 1000 --val_scene_count 100 --test_scene_count 100 \
+  --train_samples_clean 64 --train_samples_cross_onset 16 --train_samples_post_onset 16 \
+  --eval_stride 4 \
+  --adapt_mode full \
+  --lambda_base 0.2 --lambda_corr 1e-2 --lambda_gate_clean 1e-2 \
+  --epochs 8 --seed 42 --quiet
+echo --------------------------------lambda_corr=0.1--------------------------------
+python -u scripts/train_apt_predictor.py \
+  --data_path data/simulate/L-TOWN-A/predictor/pretrain_normal_1200x1d \
+  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --train_scene_count 1000 --val_scene_count 100 --test_scene_count 100 \
+  --train_samples_clean 64 --train_samples_cross_onset 16 --train_samples_post_onset 16 \
+  --eval_stride 4 \
+  --adapt_mode full \
+  --lambda_base 0.2 --lambda_corr 0.1 --lambda_gate_clean 1e-2 \
+  --epochs 8 --seed 42 --quiet
+echo --------------------------------lambda_gate_clean=0--------------------------------
+python -u scripts/train_apt_predictor.py \
+  --data_path data/simulate/L-TOWN-A/predictor/pretrain_normal_1200x1d \
+  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --train_scene_count 1000 --val_scene_count 100 --test_scene_count 100 \
+  --train_samples_clean 64 --train_samples_cross_onset 16 --train_samples_post_onset 16 \
+  --eval_stride 4 \
+  --adapt_mode full \
+  --lambda_base 0.2 --lambda_corr 1e-4 --lambda_gate_clean 0 \
+  --epochs 8 --seed 42 --quiet
+echo --------------------------------lambda_gate_clean=0.1--------------------------------
+python -u scripts/train_apt_predictor.py \
+  --data_path data/simulate/L-TOWN-A/predictor/pretrain_normal_1200x1d \
+  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --train_scene_count 1000 --val_scene_count 100 --test_scene_count 100 \
+  --train_samples_clean 64 --train_samples_cross_onset 16 --train_samples_post_onset 16 \
+  --eval_stride 4 \
+  --adapt_mode full \
+  --lambda_base 0.2 --lambda_corr 1e-4 --lambda_gate_clean 0.1 \
+  --epochs 8 --seed 42 --quiet
+echo --------------------------------samples64_32_32--------------------------------
+python -u scripts/train_apt_predictor.py \
+  --data_path data/simulate/L-TOWN-A/predictor/pretrain_normal_1200x1d \
+  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --train_scene_count 1000 --val_scene_count 100 --test_scene_count 100 \
+  --train_samples_clean 64 --train_samples_cross_onset 32 --train_samples_post_onset 32 \
+  --eval_stride 4 \
+  --adapt_mode full \
+  --lambda_base 0.2 --lambda_corr 1e-4 --lambda_gate_clean 1e-2 \
+  --epochs 8 --seed 42 --quiet
+echo --------------------------------samples64_0_0--------------------------------
+python -u scripts/train_apt_predictor.py \
+  --data_path data/simulate/L-TOWN-A/predictor/pretrain_normal_1200x1d \
+  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --train_scene_count 1000 --val_scene_count 100 --test_scene_count 100 \
+  --train_samples_clean 64 --train_samples_cross_onset 0 --train_samples_post_onset 0 \
+  --eval_stride 4 \
+  --adapt_mode full \
+  --lambda_base 0.2 --lambda_corr 1e-4 --lambda_gate_clean 1e-2 \
+  --epochs 8 --seed 42 --quiet

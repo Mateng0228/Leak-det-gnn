@@ -319,7 +319,10 @@ def _make_known_leak_records(
     *,
     scenario_start: pd.Timestamp,
     scenario_end: pd.Timestamp,
+    leak_end: Optional[pd.Timestamp] = None,
 ) -> List[LeakRecord]:
+    if leak_end is None:
+        leak_end = scenario_end
     records: List[LeakRecord] = []
     for i, rec in enumerate(known_leaks, start=1):
         d = rec.get("leak_diameter_m")
@@ -332,7 +335,7 @@ def _make_known_leak_records(
                 leak_type="abrupt",
                 start_datetime=scenario_start,
                 peak_datetime=None,
-                end_datetime=scenario_end,
+                end_datetime=leak_end,
                 leak_diameter_m=float(d),
                 discharge_coeff=rec.get("discharge_coeff", None),
             )
@@ -346,10 +349,17 @@ def build_known_state_scenario(
     scenario_start: pd.Timestamp,
     duration: pd.Timedelta,
     known_leaks: Sequence[Dict[str, Any]],
+    step_min: int,
 ) -> LeakScenario:
     scenario_start = pd.Timestamp(scenario_start)
     scenario_end = scenario_start + pd.Timedelta(duration)
-    records = _make_known_leak_records(known_leaks, scenario_start=scenario_start, scenario_end=scenario_end)
+    leak_end = scenario_end + pd.Timedelta(minutes=int(step_min))
+    records = _make_known_leak_records(
+        known_leaks,
+        scenario_start=scenario_start,
+        scenario_end=scenario_end,
+        leak_end=leak_end,
+    )
     return LeakScenario(
         scenario_id=scenario_id,
         start_datetime=scenario_start,
@@ -367,13 +377,15 @@ def build_observed_scenario(
     known_leaks: Sequence[Dict[str, Any]],
     onset_pipe_id: Optional[str],
     onset_leak_diameter_m: Optional[float],
+    step_min: int,
 ) -> LeakScenario:
     scenario_start = pd.Timestamp(scenario_start)
     pre = pd.Timedelta(pre)
     post = pd.Timedelta(post)
     duration = pre + post
     scenario_end = scenario_start + duration
-    records = _make_known_leak_records(known_leaks, scenario_start=scenario_start, scenario_end=scenario_end)
+    leak_end = scenario_end + pd.Timedelta(minutes=int(step_min))
+    records = _make_known_leak_records(known_leaks, scenario_start=scenario_start, scenario_end=scenario_end, leak_end=leak_end)
 
     if onset_pipe_id is not None:
         if onset_leak_diameter_m is None:
@@ -386,7 +398,7 @@ def build_observed_scenario(
                 leak_type="abrupt",
                 start_datetime=onset_start,
                 peak_datetime=None,
-                end_datetime=scenario_end,
+                end_datetime=leak_end,
                 leak_diameter_m=float(onset_leak_diameter_m),
                 discharge_coeff=None,
             )
@@ -905,6 +917,7 @@ def main() -> None:
             scenario_start=start,
             duration=duration,
             known_leaks=known_leaks,
+            step_min=step_min,
         )
         scen_obs = build_observed_scenario(
             scenario_id=observed_id,
@@ -914,6 +927,7 @@ def main() -> None:
             known_leaks=known_leaks,
             onset_pipe_id=None if bool(args.disable_onset) else str(onset_pipe_id),
             onset_leak_diameter_m=None if bool(args.disable_onset) else float(onset_d),
+            step_min=step_min,
         )
 
         group_uid = sanitize_id(f"predictor_group_{group_id:06d}_{state_id}")
