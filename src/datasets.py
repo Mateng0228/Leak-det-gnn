@@ -219,6 +219,7 @@ class LeakScenarioCorpus:
         self.baseline_gt_list: List[np.ndarray] = []
         self.time_feat_list: List[np.ndarray] = []
         self.leak_flow_list: List[np.ndarray] = []
+        self.predictor_pred_list: List[Optional[np.ndarray]] = []
 
         self.scene_pipe_ids: List[str] = []
         self.scene_pipe_indices: List[int] = []
@@ -408,6 +409,7 @@ class LeakScenarioCorpus:
                 self.baseline_gt_list.append(np.ascontiguousarray(base_gt_arr))
                 self.time_feat_list.append(np.ascontiguousarray(payload["time_feat"]))
                 self.leak_flow_list.append(np.ascontiguousarray(payload["leak_flow"].astype(np.float32)))
+                self.predictor_pred_list.append(None)
                 self.scene_pipe_ids.append(pipe_id)
                 self.scene_pipe_indices.append(pipe_idx)
                 self.scene_leak_types.append(str(r.get("leak_type", "")))
@@ -437,6 +439,22 @@ class LeakScenarioCorpus:
     def get_pipe_ids_in_order(self) -> List[str]:
         return list(self.pipe_ids_in_order)
 
+    def set_predictor_prediction(self, scene_idx: int, pred: np.ndarray) -> None:
+        scene_idx = int(scene_idx)
+        if scene_idx < 0 or scene_idx >= len(self.scene_ids):
+            raise IndexError(f"scene_idx out of range: {scene_idx}")
+        arr = np.asarray(pred, dtype=np.float32)
+        expected_shape = self.leak_noisy_list[scene_idx].shape
+        if arr.shape != expected_shape:
+            raise ValueError(f"predictor prediction shape mismatch for scene_idx={scene_idx}: got {arr.shape}, expected {expected_shape}")
+        self.predictor_pred_list[scene_idx] = np.ascontiguousarray(arr)
+
+    def clear_predictor_predictions(self) -> None:
+        self.predictor_pred_list = [None for _ in self.scene_ids]
+
+    def has_predictor_prediction(self, scene_idx: int) -> bool:
+        return self.predictor_pred_list[int(scene_idx)] is not None
+
     def scene_idx_from_rows(self, rows: Sequence[Dict[str, Any]]) -> List[int]:
         out: List[int] = []
         for r in rows:
@@ -461,6 +479,7 @@ class LeakScenarioCorpus:
             "baseline_gt": self.baseline_gt_list[scene_idx],
             "time_feat": self.time_feat_list[scene_idx],
             "leak_flow": self.leak_flow_list[scene_idx],
+            "predictor_pred": self.predictor_pred_list[scene_idx],
             "pipe_id": self.scene_pipe_ids[scene_idx],
             "pipe_idx": int(self.scene_pipe_indices[scene_idx]),
             "leak_type": self.scene_leak_types[scene_idx],
@@ -499,6 +518,7 @@ class LeakWindowDataset(Dataset):
         severity_scale: float = 32.0,
         eval_source: str = "all",
         eval_stride: int = 1,
+        use_precomputed_predictor: bool = False,
         seed: int = 42,
     ) -> None:
         super().__init__()
@@ -525,6 +545,7 @@ class LeakWindowDataset(Dataset):
         if self.eval_stride <= 0:
             raise ValueError("eval_stride must be >= 1")
         self.seed = int(seed)
+        self.use_precomputed_predictor = bool(use_precomputed_predictor)
 
         self.scene_indices = [int(x) for x in scene_indices]
         self.plan_scene_idx: np.ndarray
@@ -715,7 +736,7 @@ class LeakWindowDataset(Dataset):
         else:
             severity_flow_m3h = 0.0
             severity_target = 0.0
-        return {
+        sample = {
             "scenario_id": meta["scenario_id"],
             "leak_scenario_id": meta["leak_scenario_id"],
             "baseline_scenario_id": meta["baseline_scenario_id"],
@@ -741,6 +762,15 @@ class LeakWindowDataset(Dataset):
             "l_pred": int(self.l_pred),
             "l_det": int(self.l_det),
         }
+        if self.use_precomputed_predictor:
+            predictor_pred = meta.get("predictor_pred")
+            if predictor_pred is None:
+                raise ValueError(f"Precomputed predictor prediction is missing for scene_idx={scene_idx}")
+            predictor_pred_seg = np.asarray(predictor_pred, dtype=np.float32)[sl]
+            if predictor_pred_seg.shape != leak_noisy_seg.shape:
+                raise ValueError(f"predictor_pred segment shape mismatch for scene_idx={scene_idx}, t={t}: got {predictor_pred_seg.shape}, expected {leak_noisy_seg.shape}")
+            sample["predictor_pred_seg"] = torch.from_numpy(np.ascontiguousarray(predictor_pred_seg))
+        return sample
 
     
 

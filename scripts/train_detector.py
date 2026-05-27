@@ -17,6 +17,7 @@ from torch.utils.data import DataLoader
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from src.datasets import SensorStandardizer, LeakScenarioCorpus, LeakWindowDataset
 from src.models.predictor import NormalPredictorTCN, NormalPredictorGRU
+from src.models.adaptive_predictor import AdaptivePredictor, build_sensor_static_and_topology
 from src.models.detector import LeakDetector, LeakDetectorLoss
 from src.eval.window_evaluator import PipeDistanceOracle, DetectorEvaluator
 
@@ -65,10 +66,40 @@ def _filter_ok(rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [r for r in rows if str(r.get("status", "ok")).lower() == "ok"]
 
 
-def load_predictor(ckpt_path: str | Path, device: torch.device) -> Tuple[nn.Module, Dict[str, Any]]:
+def load_predictor(ckpt_path: str | Path, device: torch.device, *, inp_path: Optional[str | Path] = None) -> Tuple[nn.Module, Dict[str, Any], Dict[str, Any]]:
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    sensor_ids = [str(s) for s in ckpt["sensor_ids"]]
+
+    # New adaptive predictor checkpoint.
+    if isinstance(ckpt.get("model_config", None), dict) and "model_state_dict" in ckpt:
+        if inp_path is None:
+            raise ValueError("AdaptivePredictor checkpoint requires inp_path to rebuild sensor_static/topology_bias")
+        model_config = dict(ckpt["model_config"])
+        anchor_k = int(ckpt.get("anchor_k", max(0, int(model_config.get("sensor_static_dim", 3)) - 3)))
+        use_topology_bias = bool(ckpt.get("use_topology_bias", True))
+        sensor_static, topology_bias, _ = build_sensor_static_and_topology(inp_path, sensor_ids, anchor_k, (anchor_k > 0), use_topology_bias)
+        if int(model_config.get("sensor_static_dim", -1)) != int(sensor_static.shape[1]):
+            raise ValueError(
+                f"AdaptivePredictor sensor_static_dim mismatch: checkpoint={model_config.get('sensor_static_dim')}, "
+                f"rebuilt={int(sensor_static.shape[1])}. Check anchor_k/use_topology_bias/INP settings."
+            )
+
+        # Be defensive if metadata keys were stored inside model_config.
+        model_config.pop("anchor_k", None)
+        model_config.pop("use_topology_bias", None)
+        model = AdaptivePredictor(**model_config, sensor_static=sensor_static, topology_bias=topology_bias)
+        model.load_state_dict(ckpt["model_state_dict"])
+        model.to(device)
+        model.eval()
+        predictor_runtime = {
+            "is_adaptive": True,
+            "sensor_static": sensor_static.to(device),
+            "topology_bias": None if topology_bias is None else topology_bias.to(device),
+        }
+        return model, ckpt, predictor_runtime
+
+    # Backward-compatible old predictor checkpoint.
     arch = ckpt.get("arch", "tcn")
-    sensor_ids = ckpt["sensor_ids"]
     s = len(sensor_ids)
     if arch == "gru":
         model = NormalPredictorGRU(num_sensors=s, time_dim=9)
@@ -77,7 +108,8 @@ def load_predictor(ckpt_path: str | Path, device: torch.device) -> Tuple[nn.Modu
     model.load_state_dict(ckpt["model_state"])
     model.to(device)
     model.eval()
-    return model, ckpt
+    predictor_runtime = {"is_adaptive": False, "sensor_static": None, "topology_bias": None}
+    return model, ckpt, predictor_runtime
 
 
 def load_pipe_ids_from_inp(inp_path: str | Path) -> List[str]:
@@ -112,6 +144,7 @@ def build_predictor_outputs_from_segment(
     l_pred: int,
     l_det: int,
     device: Optional[torch.device] = None,
+    predictor_runtime: Optional[Dict[str, Any]] = None,
 ) -> torch.Tensor:
     """Return predictor outputs aligned to the detector window.
 
@@ -134,14 +167,25 @@ def build_predictor_outputs_from_segment(
 
     xs = []
     xt = []
+    tt = []
     for kk in range(l_det):
         k = l_pred + kk
         xs.append(noisy_seg[:, k - l_pred : k, :])
         xt.append(time_seg[:, k - l_pred : k, :])
+        tt.append(time_seg[:, k, :])
 
     x = torch.cat(xs, dim=0)
     tfeat = torch.cat(xt, dim=0)
-    y_hat = predictor(x, tfeat)
+    ttarget = torch.cat(tt, dim=0)
+
+    runtime = predictor_runtime or {}
+    if bool(runtime.get("is_adaptive", False)):
+        y_hat = predictor(x, tfeat, ttarget, sensor_static=runtime.get("sensor_static", None), topology_bias=runtime.get("topology_bias", None))
+    else:
+        y_hat = predictor(x, tfeat)
+
+    if isinstance(y_hat, dict):
+        y_hat = y_hat["pred"]
     if y_hat.dim() == 3:
         y_hat = y_hat[:, -1, :]
 
@@ -149,6 +193,66 @@ def build_predictor_outputs_from_segment(
     if squeeze_back:
         pred = pred.squeeze(0)
     return pred
+
+
+@torch.no_grad()
+def precompute_predictor_for_corpus(
+    *,
+    corpus: LeakScenarioCorpus,
+    scene_indices: Sequence[int],
+    predictor: nn.Module,
+    predictor_runtime: Optional[Dict[str, Any]],
+    l_pred: int,
+    device: torch.device,
+    batch_size: int = 8192,
+    quiet: bool = False,
+) -> None:
+    """Precompute scene-level predictor outputs and attach them to ``corpus``.
+
+    For every selected scene, this stores ``predictor_pred[t]`` aligned with the original time axis.
+    Entries before ``l_pred`` are filled with zeros because they are never consumed by detector windows.
+    """
+    predictor.eval()
+    scene_indices = [int(x) for x in scene_indices]
+    batch_size = max(1, int(batch_size))
+    if hasattr(corpus, "clear_predictor_predictions"):
+        # Keep any unselected scenes empty; selected scenes are overwritten below.
+        pass
+
+    for pos, scene_idx in enumerate(scene_indices, start=1):
+        meta = corpus.get_scene_arrays(scene_idx)
+        x_all = np.asarray(meta["leak_noisy"], dtype=np.float32)
+        t_all = np.asarray(meta["time_feat"], dtype=np.float32)
+        T, N = x_all.shape
+        pred_all = np.zeros((T, N), dtype=np.float32)
+        if T <= int(l_pred):
+            corpus.set_predictor_prediction(scene_idx, pred_all)
+            continue
+
+        target_times = list(range(int(l_pred), T))
+        for start in range(0, len(target_times), batch_size):
+            ts = target_times[start: start + batch_size]
+            x_hist_np = np.stack([x_all[t - int(l_pred): t, :] for t in ts], axis=0).astype(np.float32, copy=False)
+            time_hist_np = np.stack([t_all[t - int(l_pred): t, :] for t in ts], axis=0).astype(np.float32, copy=False)
+            time_target_np = np.stack([t_all[t, :] for t in ts], axis=0).astype(np.float32, copy=False)
+            x_hist = torch.from_numpy(np.ascontiguousarray(x_hist_np)).to(device)
+            time_hist = torch.from_numpy(np.ascontiguousarray(time_hist_np)).to(device)
+            time_target = torch.from_numpy(np.ascontiguousarray(time_target_np)).to(device)
+
+            runtime = predictor_runtime or {}
+            if bool(runtime.get("is_adaptive", False)):
+                y_hat = predictor(x_hist, time_hist, time_target, sensor_static=runtime.get("sensor_static", None), topology_bias=runtime.get("topology_bias", None))
+            else:
+                y_hat = predictor(x_hist, time_hist)
+            if isinstance(y_hat, dict):
+                y_hat = y_hat["pred"]
+            if y_hat.dim() == 3:
+                y_hat = y_hat[:, -1, :]
+            pred_all[np.asarray(ts, dtype=np.int64), :] = y_hat.detach().cpu().numpy().astype(np.float32, copy=False)
+
+        corpus.set_predictor_prediction(scene_idx, pred_all)
+        if (not quiet) and (pos == 1 or pos % 2000 == 0 or pos == len(scene_indices)):
+            print(f"{now()} [precompute_predictor] scenes={pos}/{len(scene_indices)} last_scene_idx={scene_idx} T={T}")
 
 
 def prepare_detector_inputs(
@@ -164,20 +268,26 @@ def prepare_detector_inputs(
     l_pred: int,
     l_det: int,
     device: torch.device,
+    predictor_runtime: Optional[Dict[str, Any]] = None,
+    predictor_pred_seg: Optional[torch.Tensor] = None,
 ) -> Dict[str, torch.Tensor]:
     if residual_source == "predictor":
-        if predictor is None:
-            raise ValueError("predictor must not be None when residual_source='predictor'")
-        with torch.no_grad():
-            pred_seq = build_predictor_outputs_from_segment(
-                predictor,
-                leak_noisy_seg,
-                time_seg,
-                l_pred=l_pred,
-                l_det=l_det,
-                device=device,
-            )
         obs_seq = leak_noisy_seg[:, l_pred:, :]
+        if predictor_pred_seg is not None:
+            pred_seq = predictor_pred_seg[:, l_pred:, :].to(device=device, dtype=obs_seq.dtype)
+        else:
+            if predictor is None:
+                raise ValueError("predictor must not be None when residual_source='predictor' and predictor_pred_seg is unavailable")
+            with torch.no_grad():
+                pred_seq = build_predictor_outputs_from_segment(
+                    predictor,
+                    leak_noisy_seg,
+                    time_seg,
+                    l_pred=l_pred,
+                    l_det=l_det,
+                    device=device,
+                    predictor_runtime=predictor_runtime,
+                )
         residual = obs_seq - pred_seq
     elif residual_source == "oracle":
         obs_seq = leak_gt_seg[:, l_pred:, :]
@@ -312,6 +422,7 @@ def make_prepare_inputs_fn(
     detector: LeakDetector,
     residual_source: str,
     predictor: Optional[nn.Module],
+    predictor_runtime: Optional[Dict[str, Any]],
     l_pred: int,
     l_det: int,
 ):
@@ -328,6 +439,8 @@ def make_prepare_inputs_fn(
             l_pred=l_pred,
             l_det=l_det,
             device=device,
+            predictor_runtime=predictor_runtime,
+            predictor_pred_seg=batch.get("predictor_pred_seg", None).to(device) if batch.get("predictor_pred_seg", None) is not None else None,
         )
 
     return _prepare_inputs
@@ -379,6 +492,7 @@ def train_one_epoch(
     *,
     residual_source: str,
     predictor: Optional[nn.Module],
+    predictor_runtime: Optional[Dict[str, Any]],
     l_pred: int,
     l_det: int,
     loss_fn: LeakDetectorLoss,
@@ -403,6 +517,9 @@ def train_one_epoch(
         leak_gt_seg = batch["leak_gt_seg"].to(device)
         baseline_gt_seg = batch["baseline_gt_seg"].to(device)
         time_seg = batch["time_seg"].to(device)
+        predictor_pred_seg = batch.get("predictor_pred_seg", None)
+        if predictor_pred_seg is not None:
+            predictor_pred_seg = predictor_pred_seg.to(device)
         pipe_label = torch.as_tensor(batch["pipe_label"], dtype=torch.long, device=device)
         det_target = torch.as_tensor(batch.get("det_target", torch.ones_like(pipe_label, dtype=torch.float32)), dtype=torch.float32, device=device)
         severity_target = batch.get("severity_target", None)
@@ -421,6 +538,8 @@ def train_one_epoch(
             l_pred=l_pred,
             l_det=l_det,
             device=device,
+            predictor_runtime=predictor_runtime,
+            predictor_pred_seg=predictor_pred_seg,
         )
         out = detector.forward(**detector_inputs)
         loss_dict = loss_fn(out, pipe_label=pipe_label, det_target=det_target, severity_target=severity_target)
@@ -465,6 +584,8 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--inp_path", type=str, required=True, help="EPANET inp path")
     ap.add_argument("--out_dir", type=str, default="results/Tmp")
     ap.add_argument("--residual_sources", type=str, nargs="+", default=["predictor", "oracle"], choices=["predictor", "oracle"])
+    ap.add_argument("--precompute_predictor", action="store_true", help="precompute predictor outputs once per selected scene and reuse them for predictor residuals")
+    ap.add_argument("--precompute_predictor_batch_size", type=int, default=8192, help="number of one-step predictor windows per precompute forward batch")
     ap.add_argument("--severity_calibrate", action="store_true", help="freeze detector except severity_head and train only severity calibration")
 
     ap.add_argument("--l_pred", type=int, default=36)
@@ -498,7 +619,7 @@ def build_argparser() -> argparse.ArgumentParser:
     # loss
     ap.add_argument("--det_weight", type=float, default=1.0)
     ap.add_argument("--loc_weight", type=float, default=1.0)
-    ap.add_argument("--severity_weight", type=float, default=1.0)
+    ap.add_argument("--severity_weight", type=float, default=0.5)
     ap.add_argument("--pipe_ignore_index", type=int, default=-1)
     ap.add_argument("--label_smoothing", type=float, default=0.0)
 
@@ -554,7 +675,7 @@ def main() -> None:
         if args.severity_calibrate:
             print(f"{now()} severity_calibrate=True; only severity_head parameters will be trainable")
 
-    predictor, predictor_ckpt = load_predictor(args.predictor_ckpt, device)
+    predictor, predictor_ckpt, predictor_runtime = load_predictor(args.predictor_ckpt, device, inp_path=args.inp_path)
     sensor_ids: List[str] = list(predictor_ckpt["sensor_ids"])
     std_mean = predictor_ckpt.get("standardizer_mean", None)
     std_std = predictor_ckpt.get("standardizer_std", None)
@@ -617,6 +738,7 @@ def main() -> None:
         eval_source=args.eval_source,
         eval_stride=args.eval_stride,
         seed=args.seed,
+        use_precomputed_predictor=bool(args.precompute_predictor and "predictor" in args.residual_sources),
     )
     val_ds = LeakWindowDataset(
         corpus,
@@ -628,6 +750,7 @@ def main() -> None:
         eval_source=args.eval_source,
         eval_stride=args.eval_stride,
         seed=args.seed + 1,
+        use_precomputed_predictor=bool(args.precompute_predictor and "predictor" in args.residual_sources),
     )
     test_ds = LeakWindowDataset(
         corpus,
@@ -639,7 +762,25 @@ def main() -> None:
         eval_source=args.test_source,
         eval_stride=args.test_stride,
         seed=args.seed + 2,
+        use_precomputed_predictor=bool(args.precompute_predictor and "predictor" in args.residual_sources),
     )
+
+    if bool(args.precompute_predictor and "predictor" in args.residual_sources):
+        selected_scene_indices = sorted(set(train_scene_indices + val_scene_indices + test_scene_indices))
+        if not args.quiet:
+            print(f"{now()} [precompute_predictor] start scenes={len(selected_scene_indices)} batch_size={args.precompute_predictor_batch_size}")
+        precompute_predictor_for_corpus(
+            corpus=corpus,
+            scene_indices=selected_scene_indices,
+            predictor=predictor,
+            predictor_runtime=predictor_runtime,
+            l_pred=args.l_pred,
+            device=device,
+            batch_size=args.precompute_predictor_batch_size,
+            quiet=args.quiet,
+        )
+        if not args.quiet:
+            print(f"{now()} [precompute_predictor] done")
 
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
     val_loader = DataLoader(val_ds, batch_size=args.eval_batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
@@ -706,10 +847,12 @@ def main() -> None:
             print(f"{now()} ===== residual_source={residual_source} =====")
 
         predictor_used = predictor if residual_source == "predictor" else None
+        predictor_runtime_used = predictor_runtime if residual_source == "predictor" else None
         prepare_inputs_fn = make_prepare_inputs_fn(
             detector=detector,
             residual_source=residual_source,
             predictor=predictor_used,
+            predictor_runtime=predictor_runtime_used,
             l_pred=args.l_pred,
             l_det=args.l_det,
         )
@@ -747,6 +890,7 @@ def main() -> None:
                 device,
                 residual_source=residual_source,
                 predictor=predictor_used,
+                predictor_runtime=predictor_runtime_used,
                 l_pred=args.l_pred,
                 l_det=args.l_det,
                 loss_fn=loss_fn,

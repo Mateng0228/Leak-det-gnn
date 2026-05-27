@@ -34,10 +34,205 @@ Output
 """
 from __future__ import annotations
 import math
-from typing import Any, Dict, Optional
+from collections import deque
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from .. import utils
+
+
+# -----------------------------------------------------------------------------
+# Predictor static/topology feature helpers
+# -----------------------------------------------------------------------------
+def _build_adj(num_nodes: int, edges: Sequence[Tuple[int, int]]) -> List[List[int]]:
+    adj: List[List[int]] = [[] for _ in range(num_nodes)]
+    for u, v in edges:
+        adj[int(u)].append(int(v))
+        adj[int(v)].append(int(u))
+    return adj
+
+
+def _bfs_dist(adj: Sequence[Sequence[int]], src: int) -> List[int]:
+    dist = [-1] * len(adj)
+    dist[int(src)] = 0
+    q: deque[int] = deque([int(src)])
+    while q:
+        u = q.popleft()
+        for v in adj[u]:
+            if dist[v] < 0:
+                dist[v] = dist[u] + 1
+                q.append(v)
+    return dist
+
+
+def _fill_none_with_median(values: Sequence[Optional[float]], name: str) -> List[float]:
+    arr = np.asarray([np.nan if v is None else float(v) for v in values], dtype=np.float32)
+    if np.all(np.isnan(arr)):
+        arr[:] = 0.0
+    else:
+        arr[np.isnan(arr)] = float(np.nanmedian(arr))
+    return [float(x) for x in arr.tolist()]
+
+
+def _parse_pipe_ids_from_inp(inp_path: str | Path) -> List[str]:
+    sections = utils.parse_epanet_inp(inp_path)
+    pipe_ids: List[str] = []
+    for line in sections.get("PIPES", []):
+        toks = line.split()
+        if toks:
+            pipe_ids.append(str(toks[0]))
+    if not pipe_ids:
+        raise ValueError(f"No pipe ids found in [PIPES] section of {inp_path}")
+    return pipe_ids
+
+
+def _parse_reservoir_ids_from_inp(inp_path: str | Path, node_to_idx: Dict[str, int]) -> List[str]:
+    sections = utils.parse_epanet_inp(inp_path)
+    reservoir_ids: List[str] = []
+    for line in sections.get("RESERVOIRS", []):
+        toks = line.split()
+        if toks and str(toks[0]) in node_to_idx:
+            reservoir_ids.append(str(toks[0]))
+    return reservoir_ids
+
+
+def build_anchor_nodes(adj: Sequence[Sequence[int]], reservoirs: Sequence[str], node_to_idx: Dict[str, int], anchor_k: int) -> List[int]:
+    if int(anchor_k) <= 0:
+        return []
+    anchor_nodes = [node_to_idx[x] for x in reservoirs if x in node_to_idx]
+    if len(anchor_nodes) == 0:
+        degrees = [len(a) for a in adj]
+        anchor_nodes = [int(max(range(len(adj)), key=lambda i: degrees[i]))]
+    candidate_nodes = [i for i in range(len(adj)) if i not in set(anchor_nodes)]
+    dist_cache: Dict[int, List[int]] = {}
+
+    def get_dist(src: int) -> List[int]:
+        if src not in dist_cache:
+            dist_cache[src] = _bfs_dist(adj, src)
+        return dist_cache[src]
+
+    while len(anchor_nodes) < int(anchor_k) and candidate_nodes:
+        best_node: Optional[int] = None
+        best_score = -1
+        for n in candidate_nodes:
+            dn = [get_dist(a)[n] for a in anchor_nodes]
+            dn = [d for d in dn if d >= 0]
+            score = min(dn) if dn else -1
+            if score > best_score:
+                best_score = score
+                best_node = n
+        if best_node is None:
+            break
+        anchor_nodes.append(best_node)
+        candidate_nodes.remove(best_node)
+    return anchor_nodes[: int(anchor_k)]
+
+
+def build_sensor_static_and_topology(
+    inp_path: str | Path,
+    sensor_ids: Sequence[str],
+    anchor_k: int = 4,
+    include_region: bool = True,
+    include_topology_bias: bool = True,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor], Dict[str, Any]]:
+    sensor_ids = [str(s) for s in sensor_ids]
+    all_pipe_ids = _parse_pipe_ids_from_inp(inp_path)
+    graph = utils.build_wdn_graph_from_inp(
+        inp_path,
+        sensor_node_ids=sensor_ids,
+        pipe_ids_in_order=all_pipe_ids,
+        include_all_nodes=True,
+        add_self_loops=False,
+        make_undirected=True,
+    )
+    node_names = graph.node_names
+    node_to_idx = graph.node_to_idx
+    missing = [s for s in sensor_ids if s not in node_to_idx]
+    if missing:
+        raise ValueError(f"Sensor ids are not EPANET node names or are missing in INP: {missing[:10]} (and {max(0, len(missing)-10)} more)")
+
+    edges: List[Tuple[int, int]] = []
+    for n1, n2 in graph.link_endpoints.values():
+        u = node_to_idx[n1]
+        v = node_to_idx[n2]
+        if u != v:
+            edges.append((u, v))
+    adj = _build_adj(len(node_names), edges)
+    sensor_node_idx = [node_to_idx[s] for s in sensor_ids]
+
+    node_attrs = utils.build_node_attribute(inp_path, node_names, graph.link_endpoints, types=("coordinate", "degree"))
+    coord_xs: List[Optional[float]] = []
+    coord_ys: List[Optional[float]] = []
+    degrees: List[Optional[float]] = []
+    for s in sensor_ids:
+        attr_map = node_attrs.get(s, {})
+        coord = attr_map.get("coordinate", None)
+        if coord is not None and len(coord) == 2:
+            x, y = coord
+            coord_xs.append(None if x is None else float(x))
+            coord_ys.append(None if y is None else float(y))
+        else:
+            coord_xs.append(None)
+            coord_ys.append(None)
+        deg = attr_map.get("degree", None)
+        degrees.append(None if deg is None else float(deg))
+
+    coord_xs_f = torch.tensor(_fill_none_with_median(coord_xs, "coord_x"), dtype=torch.float32)
+    coord_ys_f = torch.tensor(_fill_none_with_median(coord_ys, "coord_y"), dtype=torch.float32)
+    degrees_f = torch.tensor(_fill_none_with_median(degrees, "degree"), dtype=torch.float32)
+
+    coord_xs_f = 2.0 * utils.norm_minmax(coord_xs_f) - 1.0
+    coord_ys_f = 2.0 * utils.norm_minmax(coord_ys_f) - 1.0
+    degrees_f = degrees_f / torch.clamp(degrees_f.max(), min=1e-8)
+    feats = [coord_xs_f[:, None], coord_ys_f[:, None], degrees_f[:, None]]
+
+    reservoirs = _parse_reservoir_ids_from_inp(inp_path, node_to_idx)
+    anchor_nodes: List[int] = []
+    if include_region and int(anchor_k) > 0:
+        anchor_nodes = build_anchor_nodes(adj, reservoirs, node_to_idx, int(anchor_k))
+        region_cols: List[torch.Tensor] = []
+        for a in anchor_nodes:
+            dist = _bfs_dist(adj, a)
+            vals = [dist[i] if dist[i] >= 0 else 10**9 for i in sensor_node_idx]
+            region_cols.append(torch.tensor(vals, dtype=torch.float32))
+        if region_cols:
+            region = torch.stack(region_cols, dim=-1)
+            finite = region[region < 10**8]
+            maxv = torch.clamp(finite.max() if finite.numel() > 0 else torch.tensor(1.0), min=1.0)
+            region = torch.where(region >= 10**8, maxv.to(region.dtype), region) / maxv.to(region.dtype)
+            feats.append(region.to(dtype=torch.float32))
+    sensor_static = torch.cat(feats, dim=1).to(dtype=torch.float32)
+
+    topology_bias: Optional[torch.Tensor] = None
+    if include_topology_bias:
+        all_sensor_dists = [_bfs_dist(adj, s) for s in sensor_node_idx]
+        mat = torch.zeros((len(sensor_node_idx), len(sensor_node_idx)), dtype=torch.float32)
+        for i, dist in enumerate(all_sensor_dists):
+            for j, node in enumerate(sensor_node_idx):
+                d = dist[node]
+                mat[i, j] = float(d if d >= 0 else 10**9)
+        finite = mat[mat < 10**8]
+        maxv = torch.clamp(finite.max() if finite.numel() > 0 else torch.tensor(1.0), min=1.0)
+        mat = torch.where(mat >= 10**8, maxv.to(mat.dtype), mat)
+        topology_bias = -(mat / maxv.to(mat.dtype))
+
+    meta = {
+        "num_nodes": len(node_names),
+        "num_edges": len(edges),
+        "num_pipes": len(all_pipe_ids),
+        "sensor_static_dim": int(sensor_static.shape[1]),
+        "anchor_k_requested": int(anchor_k),
+        "anchor_nodes": [node_names[i] for i in anchor_nodes],
+        "reservoirs": list(reservoirs),
+        "include_region": bool(include_region),
+        "include_topology_bias": bool(include_topology_bias),
+        "topology_source": "utils.build_wdn_graph_from_inp",
+    }
+    return sensor_static, topology_bias, meta
 
 
 # -----------------------------------------------------------------------------

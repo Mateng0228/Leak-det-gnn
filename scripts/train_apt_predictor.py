@@ -6,7 +6,7 @@ import json
 import math
 import random
 from datetime import datetime
-from collections import defaultdict, deque
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import h5py
@@ -16,8 +16,7 @@ from torch.utils.data import DataLoader
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from src.datasets import SensorStandardizer, PredictorScenarioCorpus, PredictorWindowDataset, compute_sensor_stats
-from src.models.adaptive_predictor import AdaptivePredictor, AdaptivePredictorLoss
-from src import utils
+from src.models.adaptive_predictor import AdaptivePredictor, AdaptivePredictorLoss, build_sensor_static_and_topology
 
 
 # -----------------------------------------------------------------------------
@@ -151,196 +150,6 @@ def _infer_sensor_ids_from_predictor_rows(rows: Sequence[Dict[str, Any]]) -> Lis
             if ent is not None and ent.get("columns"):
                 return [str(c) for c in ent["columns"]]
     raise ValueError(f"Unable to infer sensor ids from {h5_path}, group_idx={group_idx}")
-
-
-# -----------------------------------------------------------------------------
-# INP graph, sensor static features and topology bias
-# -----------------------------------------------------------------------------
-def _build_adj(num_nodes: int, edges: Sequence[Tuple[int, int]]) -> List[List[int]]:
-    adj: List[List[int]] = [[] for _ in range(num_nodes)]
-    for u, v in edges:
-        adj[int(u)].append(int(v))
-        adj[int(v)].append(int(u))
-    return adj
-
-
-def _bfs_dist(adj: Sequence[Sequence[int]], src: int) -> List[int]:
-    dist = [-1] * len(adj)
-    dist[int(src)] = 0
-    q: deque[int] = deque([int(src)])
-    while q:
-        u = q.popleft()
-        for v in adj[u]:
-            if dist[v] < 0:
-                dist[v] = dist[u] + 1
-                q.append(v)
-    return dist
-
-
-def _fill_none_with_median(values: Sequence[Optional[float]], name: str) -> List[float]:
-    arr = np.asarray([np.nan if v is None else float(v) for v in values], dtype=np.float32)
-    if np.all(np.isnan(arr)):
-        arr[:] = 0.0
-    else:
-        arr[np.isnan(arr)] = float(np.nanmedian(arr))
-    return [float(x) for x in arr.tolist()]
-
-
-def _parse_pipe_ids_from_inp(inp_path: str | Path) -> List[str]:
-    sections = utils.parse_epanet_inp(inp_path)
-    pipe_ids: List[str] = []
-    for line in sections.get("PIPES", []):
-        toks = line.split()
-        if toks:
-            pipe_ids.append(str(toks[0]))
-    if not pipe_ids:
-        raise ValueError(f"No pipe ids found in [PIPES] section of {inp_path}")
-    return pipe_ids
-
-
-def _parse_reservoir_ids_from_inp(inp_path: str | Path, node_to_idx: Dict[str, int]) -> List[str]:
-    sections = utils.parse_epanet_inp(inp_path)
-    reservoir_ids: List[str] = []
-    for line in sections.get("RESERVOIRS", []):
-        toks = line.split()
-        if toks and str(toks[0]) in node_to_idx:
-            reservoir_ids.append(str(toks[0]))
-    return reservoir_ids
-
-
-def build_anchor_nodes(adj: Sequence[Sequence[int]], reservoirs: Sequence[str], node_to_idx: Dict[str, int], anchor_k: int) -> List[int]:
-    if int(anchor_k) <= 0:
-        return []
-    anchor_nodes = [node_to_idx[x] for x in reservoirs if x in node_to_idx]
-    if len(anchor_nodes) == 0:
-        degrees = [len(a) for a in adj]
-        anchor_nodes = [int(max(range(len(adj)), key=lambda i: degrees[i]))]
-    candidate_nodes = [i for i in range(len(adj)) if i not in set(anchor_nodes)]
-    dist_cache: Dict[int, List[int]] = {}
-
-    def get_dist(src: int) -> List[int]:
-        if src not in dist_cache:
-            dist_cache[src] = _bfs_dist(adj, src)
-        return dist_cache[src]
-
-    while len(anchor_nodes) < int(anchor_k) and candidate_nodes:
-        best_node: Optional[int] = None
-        best_score = -1
-        for n in candidate_nodes:
-            dn = [get_dist(a)[n] for a in anchor_nodes]
-            dn = [d for d in dn if d >= 0]
-            score = min(dn) if dn else -1
-            if score > best_score:
-                best_score = score
-                best_node = n
-        if best_node is None:
-            break
-        anchor_nodes.append(best_node)
-        candidate_nodes.remove(best_node)
-    return anchor_nodes[: int(anchor_k)]
-
-
-def build_sensor_static_and_topology(
-    inp_path: str | Path,
-    sensor_ids: Sequence[str],
-    anchor_k: int = 4,
-    include_region: bool = True,
-    include_topology_bias: bool = True,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor], Dict[str, Any]]:
-    sensor_ids = [str(s) for s in sensor_ids]
-    all_pipe_ids = _parse_pipe_ids_from_inp(inp_path)
-    graph = utils.build_wdn_graph_from_inp(
-        inp_path,
-        sensor_node_ids=sensor_ids,
-        pipe_ids_in_order=all_pipe_ids,
-        include_all_nodes=True,
-        add_self_loops=False,
-        make_undirected=True,
-    )
-    node_names = graph.node_names
-    node_to_idx = graph.node_to_idx
-    missing = [s for s in sensor_ids if s not in node_to_idx]
-    if missing:
-        raise ValueError(f"Sensor ids are not EPANET node names or are missing in INP: {missing[:10]} (and {max(0, len(missing)-10)} more)")
-
-    edges: List[Tuple[int, int]] = []
-    for n1, n2 in graph.link_endpoints.values():
-        u = node_to_idx[n1]
-        v = node_to_idx[n2]
-        if u != v:
-            edges.append((u, v))
-    adj = _build_adj(len(node_names), edges)
-    sensor_node_idx = [node_to_idx[s] for s in sensor_ids]
-
-    node_attrs = utils.build_node_attribute(inp_path, node_names, graph.link_endpoints, types=("coordinate", "degree"))
-    coord_xs: List[Optional[float]] = []
-    coord_ys: List[Optional[float]] = []
-    degrees: List[Optional[float]] = []
-    for s in sensor_ids:
-        attr_map = node_attrs.get(s, {})
-        coord = attr_map.get("coordinate", None)
-        if coord is not None and len(coord) == 2:
-            x, y = coord
-            coord_xs.append(None if x is None else float(x))
-            coord_ys.append(None if y is None else float(y))
-        else:
-            coord_xs.append(None)
-            coord_ys.append(None)
-        deg = attr_map.get("degree", None)
-        degrees.append(None if deg is None else float(deg))
-
-    coord_xs_f = torch.tensor(_fill_none_with_median(coord_xs, "coord_x"), dtype=torch.float32)
-    coord_ys_f = torch.tensor(_fill_none_with_median(coord_ys, "coord_y"), dtype=torch.float32)
-    degrees_f = torch.tensor(_fill_none_with_median(degrees, "degree"), dtype=torch.float32)
-
-    coord_xs_f = 2.0 * utils.norm_minmax(coord_xs_f) - 1.0
-    coord_ys_f = 2.0 * utils.norm_minmax(coord_ys_f) - 1.0
-    degrees_f = degrees_f / torch.clamp(degrees_f.max(), min=1e-8)
-    feats = [coord_xs_f[:, None], coord_ys_f[:, None], degrees_f[:, None]]
-
-    reservoirs = _parse_reservoir_ids_from_inp(inp_path, node_to_idx)
-    anchor_nodes: List[int] = []
-    if include_region and int(anchor_k) > 0:
-        anchor_nodes = build_anchor_nodes(adj, reservoirs, node_to_idx, int(anchor_k))
-        region_cols: List[torch.Tensor] = []
-        for a in anchor_nodes:
-            dist = _bfs_dist(adj, a)
-            vals = [dist[i] if dist[i] >= 0 else 10**9 for i in sensor_node_idx]
-            region_cols.append(torch.tensor(vals, dtype=torch.float32))
-        if region_cols:
-            region = torch.stack(region_cols, dim=-1)
-            finite = region[region < 10**8]
-            maxv = torch.clamp(finite.max() if finite.numel() > 0 else torch.tensor(1.0), min=1.0)
-            region = torch.where(region >= 10**8, maxv.to(region.dtype), region) / maxv.to(region.dtype)
-            feats.append(region.to(dtype=torch.float32))
-    sensor_static = torch.cat(feats, dim=1).to(dtype=torch.float32)
-
-    topology_bias: Optional[torch.Tensor] = None
-    if include_topology_bias:
-        all_sensor_dists = [_bfs_dist(adj, s) for s in sensor_node_idx]
-        mat = torch.zeros((len(sensor_node_idx), len(sensor_node_idx)), dtype=torch.float32)
-        for i, dist in enumerate(all_sensor_dists):
-            for j, node in enumerate(sensor_node_idx):
-                d = dist[node]
-                mat[i, j] = float(d if d >= 0 else 10**9)
-        finite = mat[mat < 10**8]
-        maxv = torch.clamp(finite.max() if finite.numel() > 0 else torch.tensor(1.0), min=1.0)
-        mat = torch.where(mat >= 10**8, maxv.to(mat.dtype), mat)
-        topology_bias = -(mat / maxv.to(mat.dtype))
-
-    meta = {
-        "num_nodes": len(node_names),
-        "num_edges": len(edges),
-        "num_pipes": len(all_pipe_ids),
-        "sensor_static_dim": int(sensor_static.shape[1]),
-        "anchor_k_requested": int(anchor_k),
-        "anchor_nodes": [node_names[i] for i in anchor_nodes],
-        "reservoirs": list(reservoirs),
-        "include_region": bool(include_region),
-        "include_topology_bias": bool(include_topology_bias),
-        "topology_source": "utils.build_wdn_graph_from_inp",
-    }
-    return sensor_static, topology_bias, meta
 
 
 # -----------------------------------------------------------------------------
@@ -574,6 +383,119 @@ def format_eval_metrics(prefix: str, metrics: Dict[str, float]) -> List[str]:
     return [line1, line3]
 
 
+def _mean_available_metric(metrics: Dict[str, float], keys: Sequence[str], *, metric_name: str) -> float:
+    vals: List[float] = []
+    missing: List[str] = []
+    for key in keys:
+        if key not in metrics:
+            missing.append(key)
+            continue
+        val = float(metrics[key])
+        if math.isfinite(val):
+            vals.append(val)
+    if not vals:
+        raise KeyError(
+            f"Cannot resolve best_metric={metric_name!r}; none of the required metrics are available. "
+            f"Missing keys: {missing}"
+        )
+    return float(sum(vals) / len(vals))
+
+
+def resolve_best_metric(metrics: Dict[str, float], best_metric: str) -> float:
+    """Resolve the scalar metric used for best-checkpoint selection.
+
+    User-facing names are intentionally short. Names without an explicit suffix
+    use raw-pressure metrics by default.
+
+    Supported examples:
+      - loss
+      - pred_mae, pred_rmse
+      - clean_mae, cross_onset_mae, post_onset_mae
+      - onset_mae, onset_rmse
+      - balanced_mae, balanced_rmse
+
+    ``onset_*`` is the simple bucket-level mean of cross_onset and post_onset.
+    ``balanced_*`` is the simple bucket-level mean of clean, cross_onset and post_onset.
+    """
+
+    name = str(best_metric).strip().lower()
+    if not name:
+        raise ValueError("best_metric must be a non-empty string")
+
+    # Backward/typo tolerance.
+    name = name.replace("post_ontset", "post_onset")
+    name = name.replace("_pred_", "_")
+    if name.startswith("pred_"):
+        name = name[len("pred_"):]
+
+    if name in metrics:
+        val = float(metrics[name])
+        if not math.isfinite(val):
+            raise ValueError(f"best_metric={best_metric!r} resolved to non-finite value: {val}")
+        return val
+
+    scale = "raw"
+    if name.endswith("_raw"):
+        name = name[:-4]
+    elif name.endswith("_std"):
+        name = name[:-4]
+        scale = "std"
+
+    if name == "loss":
+        if "loss" not in metrics:
+            raise KeyError("best_metric='loss' requested, but metrics does not contain 'loss'")
+        return float(metrics["loss"])
+
+    if name.endswith("_mae"):
+        kind = "mae"
+        target = name[:-4]
+    elif name.endswith("_rmse"):
+        kind = "rmse"
+        target = name[:-5]
+    else:
+        raise ValueError(
+            f"Unknown best_metric={best_metric!r}. Examples: loss, pred_mae, pred_rmse, "
+            "clean_mae, cross_onset_mae, post_onset_mae, onset_mae, balanced_mae."
+        )
+
+    if scale != "raw":
+        raise ValueError(
+            f"best_metric={best_metric!r} requests {scale!r} scale, but this training script "
+            "currently records raw-pressure validation metrics for best-checkpoint selection."
+        )
+
+    if target in ("", "pred", "overall"):
+        key = f"{kind}_raw"
+        if key not in metrics:
+            raise KeyError(f"best_metric={best_metric!r} resolved to missing metric key {key!r}")
+        return float(metrics[key])
+
+    if target in {"clean", "cross_onset", "post_onset", "stable"}:
+        key = f"{kind}_raw_{target}"
+        if key not in metrics:
+            raise KeyError(f"best_metric={best_metric!r} resolved to missing metric key {key!r}")
+        return float(metrics[key])
+
+    if target == "onset":
+        return _mean_available_metric(
+            metrics,
+            [f"{kind}_raw_cross_onset", f"{kind}_raw_post_onset"],
+            metric_name=best_metric,
+        )
+
+    if target == "balanced":
+        return _mean_available_metric(
+            metrics,
+            [f"{kind}_raw_clean", f"{kind}_raw_cross_onset", f"{kind}_raw_post_onset"],
+            metric_name=best_metric,
+        )
+
+    raise ValueError(
+        f"Unknown best_metric={best_metric!r}. Examples: loss, pred_mae, pred_rmse, "
+        "clean_mae, cross_onset_mae, post_onset_mae, onset_mae, balanced_mae."
+    )
+
+
 def train_one_epoch(
     *,
     model: torch.nn.Module,
@@ -685,7 +607,7 @@ def train_one_epoch(
 # Checkpoints
 # -----------------------------------------------------------------------------
 def load_checkpoint_object(path: str | Path) -> Dict[str, Any]:
-    obj = torch.load(str(path), map_location="cpu")
+    obj = torch.load(str(path), map_location="cpu", weights_only=False)
     if not isinstance(obj, dict):
         raise ValueError(f"Checkpoint must be a dict, got {type(obj)} from {path}")
     return obj
@@ -708,10 +630,10 @@ def get_optimizer_state_from_checkpoint(ckpt: Dict[str, Any]) -> Optional[Dict[s
 
 
 def get_best_metric_from_checkpoint(ckpt: Dict[str, Any]) -> float:
-    if "best_val_loss" in ckpt:
-        return float(ckpt["best_val_loss"])
     if "best_metric" in ckpt:
         return float(ckpt["best_metric"])
+    if "best_val_loss" in ckpt:
+        return float(ckpt["best_val_loss"])
     return float("inf")
 
 
@@ -746,8 +668,11 @@ def save_checkpoint(
     sensor_ids: Sequence[str],
     standardizer_mean: Optional[np.ndarray],
     standardizer_std: Optional[np.ndarray],
+    anchor_k: int,
+    use_topology_bias: bool,
     model_config: Dict[str, Any],
     include_optimizer: bool = False,
+    best_metric_name: str = "",
 ) -> None:
     """Save a compact checkpoint.
     The checkpoint stores only the model state and the data conventions required
@@ -758,10 +683,13 @@ def save_checkpoint(
     ckpt: Dict[str, Any] = {
         "model_state_dict": model.state_dict(),
         "epoch": int(epoch),
-        "best_val_loss": float(best_metric),
+        "best_metric": float(best_metric),
+        "best_metric_name": str(best_metric_name),
         "sensor_ids": [str(s) for s in sensor_ids],
         "standardizer_mean": None if standardizer_mean is None else np.asarray(standardizer_mean, dtype=np.float32),
         "standardizer_std": None if standardizer_std is None else np.asarray(standardizer_std, dtype=np.float32),
+        "anchor_k": int(anchor_k),
+        "use_topology_bias": bool(use_topology_bias),
         "model_config": dict(model_config),
     }
     if include_optimizer and optimizer is not None:
@@ -794,9 +722,9 @@ def build_argparser() -> argparse.ArgumentParser:
 
     # Dataset/window.
     p.add_argument("--window_steps", type=int, default=36)
-    p.add_argument("--train_samples_clean", type=int, default=64)
-    p.add_argument("--train_samples_cross_onset", type=int, default=16)
-    p.add_argument("--train_samples_post_onset", type=int, default=16)
+    p.add_argument("--train_samples_clean", type=int, default=32)
+    p.add_argument("--train_samples_cross_onset", type=int, default=32)
+    p.add_argument("--train_samples_post_onset", type=int, default=32)
     p.add_argument("--train_samples_onset", type=int, default=0, help="Aggregate onset sampling. Mutually exclusive with cross/post onset sample args.")
     p.add_argument("--train_samples_stable", type=int, default=0)
     p.add_argument("--eval_stride", type=int, default=4)
@@ -823,9 +751,9 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--loss_type", type=str, default="huber", choices=["huber", "smooth_l1", "mse", "l1"])
     p.add_argument("--huber_delta", type=float, default=1.0)
     p.add_argument("--lambda_pred", type=float, default=1.0)
-    p.add_argument("--lambda_base", type=float, default=0.2)
-    p.add_argument("--lambda_corr", type=float, default=1e-4)
-    p.add_argument("--lambda_gate_clean", type=float, default=1e-2)
+    p.add_argument("--lambda_base", type=float, default=0.05)
+    p.add_argument("--lambda_corr", type=float, default=0.01)
+    p.add_argument("--lambda_gate_clean", type=float, default=0.01)
     p.add_argument("--lambda_gate_smooth", type=float, default=0.0)
     p.add_argument("--bucket_weights", type=str, default="", help="JSON file or comma string like clean=1,cross_onset=1,post_onset=1.5")
 
@@ -846,6 +774,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--non_strict_load", action="store_true")
     p.add_argument("--log_every", type=int, default=0, help="Print average training loss every N batches within each epoch. 0 disables batch-level logging.")
     p.add_argument("--quiet", action="store_true", help="Suppress all progress logs except the final test result.")
+    p.add_argument("--best_metric", type=str, default="balanced_mae", help=("Metric for best checkpoint selection. Examples: loss, pred/clean/cross_onset/post_onset/onset/balanced_mae/rmse."))
 
     # Reserved for future observation mode.
     p.add_argument("--observation_csv", type=str, default="", help="Reserved; not implemented in first training script.")
@@ -1055,10 +984,12 @@ def main() -> None:
                 amp=args.amp,
                 standardizer=standardizer,
             )
-        monitor = val_metrics.get("loss", train_metrics.get("loss", float("inf")))
+        metric_source = val_metrics if val_metrics else train_metrics
+        monitor = resolve_best_metric(metric_source, args.best_metric)
         if val_metrics:
             for line in format_eval_metrics("[val]", val_metrics):
                 log_print(line, quiet=args.quiet)
+            log_print(f"[best_metric] {args.best_metric}={monitor:.6f} best={best_metric:.6f}", quiet=args.quiet)
 
         save_checkpoint(
             save_dir / "last.pt",
@@ -1069,8 +1000,11 @@ def main() -> None:
             sensor_ids=sensor_ids,
             standardizer_mean=std_mean,
             standardizer_std=std_std,
+            anchor_k=args.anchor_k,
+            use_topology_bias=topology_bias is not None,
             model_config=model_config,
             include_optimizer=True,
+            best_metric_name=args.best_metric,
         )
         if monitor < best_metric:
             best_metric = float(monitor)
@@ -1083,11 +1017,29 @@ def main() -> None:
                 sensor_ids=sensor_ids,
                 standardizer_mean=std_mean,
                 standardizer_std=std_std,
+                anchor_k=args.anchor_k,
+                use_topology_bias=topology_bias is not None,
                 model_config=model_config,
                 include_optimizer=False,
+                best_metric_name=args.best_metric,
             )
 
     if test_loader is not None:
+        best_path = save_dir / "best.pt"
+        if best_path.exists():
+            best_ckpt = load_checkpoint_object(best_path)
+            model.load_state_dict(get_model_state_from_checkpoint(best_ckpt), strict=True)
+    
+            best_metric_name = best_ckpt.get("best_metric_name", "unknown")
+            best_metric_value = best_ckpt.get("best_metric", best_ckpt.get("best_val_loss", float("nan")))
+            best_epoch = best_ckpt.get("epoch", "unknown")
+    
+            log_print(
+                f"[checkpoint] loaded best model for test: "
+                f"epoch={best_epoch} {best_metric_name}={float(best_metric_value):.6f}",
+                quiet=args.quiet,
+            )
+    
         test_metrics = evaluate(
             model=model,
             loader=test_loader,
