@@ -236,6 +236,32 @@ def build_sensor_static_and_topology(
 
 
 # -----------------------------------------------------------------------------
+# Predictor ablation helpers
+# -----------------------------------------------------------------------------
+def _parse_trend_channels(channels: str | Sequence[str]) -> List[str]:
+    """Normalize trend channel specification for ablation experiments.
+
+    Supported channels are:
+      - dev: x_hist - p_base_hist
+      - dx : first difference of x_hist
+      - cum: x_hist - x_hist[:, :1]
+    """
+    if isinstance(channels, str):
+        parts = [x.strip().lower() for x in channels.split(",") if x.strip()]
+    else:
+        parts = [str(x).strip().lower() for x in channels]
+    if not parts:
+        raise ValueError("trend_channels must contain at least one channel")
+    valid = {"dev", "dx", "cum"}
+    bad = [x for x in parts if x not in valid]
+    if bad:
+        raise ValueError(f"Unknown trend_channels={bad}; valid={sorted(valid)}")
+    if len(set(parts)) != len(parts):
+        raise ValueError(f"Duplicate trend_channels are not allowed: {parts}")
+    return parts
+
+
+# -----------------------------------------------------------------------------
 # TCN building blocks
 # -----------------------------------------------------------------------------
 class CausalConv1d(nn.Module):
@@ -634,6 +660,10 @@ class TimeAnchoredTrendAdaptivePredictor(nn.Module):
         attention_gamma_init: float = 0.0,
         topology_bias_scale_init: float = 1.0,
         correction_scale_init: float = 1.0,
+        prediction_mode: str = "baseline_corr",
+        attention_mode: str = "topology",
+        gate_mode: str = "learned",
+        trend_channels: str | Sequence[str] = "dev,dx,cum",
         sensor_static: Optional[torch.Tensor] = None,
         topology_bias: Optional[torch.Tensor] = None,
     ) -> None:
@@ -642,6 +672,16 @@ class TimeAnchoredTrendAdaptivePredictor(nn.Module):
         self.time_dim = int(time_dim)
         self.sensor_static_dim = int(sensor_static_dim)
         self.hidden_channels = int(hidden_channels)
+        self.prediction_mode = str(prediction_mode).lower().strip()
+        if self.prediction_mode not in {"baseline_corr", "persistence"}:
+            raise ValueError("prediction_mode must be one of {'baseline_corr', 'persistence'}")
+        self.attention_mode = str(attention_mode).lower().strip()
+        if self.attention_mode not in {"topology", "plain", "none"}:
+            raise ValueError("attention_mode must be one of {'topology', 'plain', 'none'}")
+        self.gate_mode = str(gate_mode).lower().strip()
+        if self.gate_mode not in {"learned", "ones"}:
+            raise ValueError("gate_mode must be one of {'learned', 'ones'}")
+        self.trend_channels = _parse_trend_channels(trend_channels)
 
         if sensor_static is not None:
             sensor_static = torch.as_tensor(sensor_static, dtype=torch.float32)
@@ -668,7 +708,7 @@ class TimeAnchoredTrendAdaptivePredictor(nn.Module):
             dropout=float(dropout),
         )
 
-        trend_input_dim = 3 + self.time_dim + self.sensor_static_dim
+        trend_input_dim = len(self.trend_channels) + self.time_dim + self.sensor_static_dim
         self.trend_tcn = SharedTrendTCN(
             input_dim=trend_input_dim,
             hidden_channels=self.hidden_channels,
@@ -732,14 +772,16 @@ class TimeAnchoredTrendAdaptivePredictor(nn.Module):
         sensor_static: torch.Tensor,
     ) -> torch.Tensor:
         B, L, N = dev.shape
-        gated = torch.stack(
-            [
-                gates[..., 0] * dev,
-                gates[..., 1] * dx,
-                gates[..., 2] * cum,
-            ],
-            dim=-1,
-        )  # [B,L,N,3]
+        channel_map = {
+            "dev": (dev, 0),
+            "dx": (dx, 1),
+            "cum": (cum, 2),
+        }
+        gated_channels: List[torch.Tensor] = []
+        for name in self.trend_channels:
+            value, gate_idx = channel_map[name]
+            gated_channels.append(gates[..., gate_idx] * value)
+        gated = torch.stack(gated_channels, dim=-1)  # [B,L,N,C_trend]
         time_b = time_hist[:, :, None, :].expand(B, L, N, self.time_dim)
         if self.sensor_static_dim > 0:
             static_b = sensor_static[None, None, :, :].expand(B, L, N, self.sensor_static_dim)
@@ -782,14 +824,32 @@ class TimeAnchoredTrendAdaptivePredictor(nn.Module):
         dx = self._first_difference(x_hist)
         cum = self._cum_change(x_hist)
 
-        gates = self.gate(dev, dx, cum, time_hist, st)  # [B,L,N,3]
+        if self.gate_mode == "learned":
+            gates = self.gate(dev, dx, cum, time_hist, st)  # [B,L,N,3]
+        elif self.gate_mode == "ones":
+            gates = torch.ones(B, L, N, 3, device=x_hist.device, dtype=x_hist.dtype)
+        else:
+            raise RuntimeError(f"Unhandled gate_mode={self.gate_mode}")
         trend_input = self._make_trend_input(dev=dev, dx=dx, cum=cum, gates=gates, time_hist=time_hist, sensor_static=st)
 
         h = self.trend_tcn(trend_input)  # [B,N,D]
-        h = self.sensor_attention(h, topology_bias=topology_bias)
+        if self.attention_mode == "topology":
+            h = self.sensor_attention(h, topology_bias=topology_bias)
+        elif self.attention_mode == "plain":
+            h = self.sensor_attention(h, topology_bias=None)
+        elif self.attention_mode == "none":
+            pass
+        else:
+            raise RuntimeError(f"Unhandled attention_mode={self.attention_mode}")
         h = self.state_adapter(h)
         corr = self.correction_head(h).squeeze(-1) * self.correction_scale.to(device=x_hist.device, dtype=x_hist.dtype)
-        pred_raw = p_base_target + corr
+        if self.prediction_mode == "baseline_corr":
+            pred_anchor = p_base_target
+        elif self.prediction_mode == "persistence":
+            pred_anchor = x_hist[:, -1, :]
+        else:
+            raise RuntimeError(f"Unhandled prediction_mode={self.prediction_mode}")
+        pred_raw = pred_anchor + corr
         pred = pred_raw * self.sensor_affine_scale[None, :].to(device=x_hist.device, dtype=x_hist.dtype) + self.sensor_affine_bias[None, :].to(device=x_hist.device, dtype=x_hist.dtype)
 
         if not return_dict:
@@ -798,6 +858,7 @@ class TimeAnchoredTrendAdaptivePredictor(nn.Module):
             "pred": pred,
             "pred_raw": pred_raw,
             "p_base": p_base_target,
+            "pred_anchor": pred_anchor,
             "corr": corr,
             "p_base_hist": p_base_hist,
             "dev": dev,

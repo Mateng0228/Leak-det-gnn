@@ -82,6 +82,19 @@ def log_print(message: str, *, quiet: bool = False) -> None:
         print(f"{now()} {message}")
 
 
+def make_best_checkpoint_path(save_dir: str | Path, suffix: str = "") -> Path:
+    suffix = str(suffix or "").strip()
+    if not suffix:
+        return Path(save_dir) / "best.pt"
+    if suffix.endswith(".pt"):
+        suffix = suffix[:-3]
+    suffix = suffix.strip("_-")
+    suffix = suffix.replace("/", "_").replace("\\", "_")
+    if not suffix:
+        return Path(save_dir) / "best.pt"
+    return Path(save_dir) / f"best_{suffix}.pt"
+
+
 # -----------------------------------------------------------------------------
 # Standardizer IO and predictor-HDF5 stats
 # -----------------------------------------------------------------------------
@@ -655,6 +668,10 @@ def make_model_config_from_args(args: argparse.Namespace, *, num_sensors: int, s
         "attention_gamma_init": float(args.attention_gamma_init),
         "topology_bias_scale_init": float(args.topology_bias_scale_init),
         "correction_scale_init": float(args.correction_scale_init),
+        "prediction_mode": str(args.prediction_mode),
+        "attention_mode": str(args.attention_mode),
+        "gate_mode": str(args.gate_mode),
+        "trend_channels": str(args.trend_channels),
     }
 
 
@@ -743,6 +760,10 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--attention_gamma_init", type=float, default=0.0)
     p.add_argument("--topology_bias_scale_init", type=float, default=1.0)
     p.add_argument("--correction_scale_init", type=float, default=1.0)
+    p.add_argument("--prediction_mode", type=str, default="baseline_corr", choices=["baseline_corr", "persistence"], help="Ablation: output anchor mode.")
+    p.add_argument("--attention_mode", type=str, default="topology", choices=["topology", "plain", "none"], help="Ablation: sensor attention mode.")
+    p.add_argument("--gate_mode", type=str, default="learned", choices=["learned", "ones"], help="Ablation: reliability gate mode.")
+    p.add_argument("--trend_channels", type=str, default="dev,dx,cum", help="Comma-separated trend channels, e.g. dev,dx,cum or dx,cum.")
     p.add_argument("--adapt_mode", type=str, default="full", choices=["full", "state_adapter", "state_head", "calibration", "last_blocks"])
     p.add_argument("--last_n_tcn_blocks", type=int, default=1)
     p.add_argument("--train_adapter_in_calibration", action="store_true")
@@ -775,6 +796,7 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--log_every", type=int, default=0, help="Print average training loss every N batches within each epoch. 0 disables batch-level logging.")
     p.add_argument("--quiet", action="store_true", help="Suppress all progress logs except the final test result.")
     p.add_argument("--best_metric", type=str, default="balanced_mae", help=("Metric for best checkpoint selection. Examples: loss, pred/clean/cross_onset/post_onset/onset/balanced_mae/rmse."))
+    p.add_argument("--best_suffix", type=str, default="", help="Optional suffix for best checkpoint name. Example: 'persistence' saves best_persistence.pt.")
 
     # Reserved for future observation mode.
     p.add_argument("--observation_csv", type=str, default="", help="Reserved; not implemented in first training script.")
@@ -787,6 +809,7 @@ def main() -> None:
     set_seed(args.seed)
 
     save_dir = ensure_dir(args.save_dir)
+    best_path = make_best_checkpoint_path(save_dir, args.best_suffix)
     if args.observation_csv:
         raise NotImplementedError("Observation-mode training is reserved for a later version of train_apt_predictor.py")
     data_path = Path(args.data_path)
@@ -941,6 +964,8 @@ def main() -> None:
     val_loader = None if val_ds is None else DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
     test_loader = None if test_ds is None else DataLoader(test_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
 
+    effective_use_topology_bias = bool(topology_bias is not None and str(model_config.get("attention_mode", "topology")) == "topology")
+
     # Save compact run configuration. Heavy/static tensors stay out of config and checkpoints.
     run_cfg = vars(args).copy()
     run_cfg.update({
@@ -948,6 +973,7 @@ def main() -> None:
         "sensor_static_dim": int(sensor_static.shape[1]),
         "bucket_samples_per_scene": bucket_samples,
         "model_config": model_config,
+        "best_checkpoint": str(best_path),
         "standardizer": {
             "enabled": standardizer is not None,
             "source": "checkpoint" if ckpt is not None and std_mean is not None else ("computed_from_data" if std_mean is not None else "none"),
@@ -1001,7 +1027,7 @@ def main() -> None:
             standardizer_mean=std_mean,
             standardizer_std=std_std,
             anchor_k=args.anchor_k,
-            use_topology_bias=topology_bias is not None,
+            use_topology_bias=effective_use_topology_bias,
             model_config=model_config,
             include_optimizer=True,
             best_metric_name=args.best_metric,
@@ -1009,7 +1035,7 @@ def main() -> None:
         if monitor < best_metric:
             best_metric = float(monitor)
             save_checkpoint(
-                save_dir / "best.pt",
+                best_path,
                 model=model,
                 optimizer=None,
                 epoch=epoch,
@@ -1018,14 +1044,13 @@ def main() -> None:
                 standardizer_mean=std_mean,
                 standardizer_std=std_std,
                 anchor_k=args.anchor_k,
-                use_topology_bias=topology_bias is not None,
+                use_topology_bias=effective_use_topology_bias,
                 model_config=model_config,
                 include_optimizer=False,
                 best_metric_name=args.best_metric,
             )
 
     if test_loader is not None:
-        best_path = save_dir / "best.pt"
         if best_path.exists():
             best_ckpt = load_checkpoint_object(best_path)
             model.load_state_dict(get_model_state_from_checkpoint(best_ckpt), strict=True)

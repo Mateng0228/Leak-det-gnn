@@ -3,6 +3,7 @@ import os
 import sys
 import argparse
 import json
+import math
 import random
 from collections import defaultdict
 from pathlib import Path
@@ -66,7 +67,12 @@ def _filter_ok(rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [r for r in rows if str(r.get("status", "ok")).lower() == "ok"]
 
 
-def load_predictor(ckpt_path: str | Path, device: torch.device, *, inp_path: Optional[str | Path] = None) -> Tuple[nn.Module, Dict[str, Any], Dict[str, Any]]:
+def load_predictor(
+    ckpt_path: str | Path,
+    device: torch.device,
+    *,
+    inp_path: Optional[str | Path] = None,
+) -> Tuple[nn.Module, Dict[str, Any], Dict[str, Any]]:
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     sensor_ids = [str(s) for s in ckpt["sensor_ids"]]
 
@@ -77,7 +83,13 @@ def load_predictor(ckpt_path: str | Path, device: torch.device, *, inp_path: Opt
         model_config = dict(ckpt["model_config"])
         anchor_k = int(ckpt.get("anchor_k", max(0, int(model_config.get("sensor_static_dim", 3)) - 3)))
         use_topology_bias = bool(ckpt.get("use_topology_bias", True))
-        sensor_static, topology_bias, _ = build_sensor_static_and_topology(inp_path, sensor_ids, anchor_k, (anchor_k > 0), use_topology_bias)
+        sensor_static, topology_bias, _ = build_sensor_static_and_topology(
+            inp_path=inp_path,
+            sensor_ids=sensor_ids,
+            anchor_k=anchor_k,
+            include_region=(anchor_k > 0),
+            include_topology_bias=use_topology_bias,
+        )
         if int(model_config.get("sensor_static_dim", -1)) != int(sensor_static.shape[1]):
             raise ValueError(
                 f"AdaptivePredictor sensor_static_dim mismatch: checkpoint={model_config.get('sensor_static_dim')}, "
@@ -87,7 +99,11 @@ def load_predictor(ckpt_path: str | Path, device: torch.device, *, inp_path: Opt
         # Be defensive if metadata keys were stored inside model_config.
         model_config.pop("anchor_k", None)
         model_config.pop("use_topology_bias", None)
-        model = AdaptivePredictor(**model_config, sensor_static=sensor_static, topology_bias=topology_bias)
+        model = AdaptivePredictor(
+            **model_config,
+            sensor_static=sensor_static,
+            topology_bias=topology_bias,
+        )
         model.load_state_dict(ckpt["model_state_dict"])
         model.to(device)
         model.eval()
@@ -108,7 +124,11 @@ def load_predictor(ckpt_path: str | Path, device: torch.device, *, inp_path: Opt
     model.load_state_dict(ckpt["model_state"])
     model.to(device)
     model.eval()
-    predictor_runtime = {"is_adaptive": False, "sensor_static": None, "topology_bias": None}
+    predictor_runtime = {
+        "is_adaptive": False,
+        "sensor_static": None,
+        "topology_bias": None,
+    }
     return model, ckpt, predictor_runtime
 
 
@@ -180,7 +200,13 @@ def build_predictor_outputs_from_segment(
 
     runtime = predictor_runtime or {}
     if bool(runtime.get("is_adaptive", False)):
-        y_hat = predictor(x, tfeat, ttarget, sensor_static=runtime.get("sensor_static", None), topology_bias=runtime.get("topology_bias", None))
+        y_hat = predictor(
+            x,
+            tfeat,
+            ttarget,
+            sensor_static=runtime.get("sensor_static", None),
+            topology_bias=runtime.get("topology_bias", None),
+        )
     else:
         y_hat = predictor(x, tfeat)
 
@@ -209,8 +235,9 @@ def precompute_predictor_for_corpus(
 ) -> None:
     """Precompute scene-level predictor outputs and attach them to ``corpus``.
 
-    For every selected scene, this stores ``predictor_pred[t]`` aligned with the original time axis.
-    Entries before ``l_pred`` are filled with zeros because they are never consumed by detector windows.
+    For every selected scene, this stores ``predictor_pred[t]`` aligned with the
+    original time axis. Entries before ``l_pred`` are filled with zeros because
+    they are never consumed by detector windows.
     """
     predictor.eval()
     scene_indices = [int(x) for x in scene_indices]
@@ -235,13 +262,20 @@ def precompute_predictor_for_corpus(
             x_hist_np = np.stack([x_all[t - int(l_pred): t, :] for t in ts], axis=0).astype(np.float32, copy=False)
             time_hist_np = np.stack([t_all[t - int(l_pred): t, :] for t in ts], axis=0).astype(np.float32, copy=False)
             time_target_np = np.stack([t_all[t, :] for t in ts], axis=0).astype(np.float32, copy=False)
+
             x_hist = torch.from_numpy(np.ascontiguousarray(x_hist_np)).to(device)
             time_hist = torch.from_numpy(np.ascontiguousarray(time_hist_np)).to(device)
             time_target = torch.from_numpy(np.ascontiguousarray(time_target_np)).to(device)
 
             runtime = predictor_runtime or {}
             if bool(runtime.get("is_adaptive", False)):
-                y_hat = predictor(x_hist, time_hist, time_target, sensor_static=runtime.get("sensor_static", None), topology_bias=runtime.get("topology_bias", None))
+                y_hat = predictor(
+                    x_hist,
+                    time_hist,
+                    time_target,
+                    sensor_static=runtime.get("sensor_static", None),
+                    topology_bias=runtime.get("topology_bias", None),
+                )
             else:
                 y_hat = predictor(x_hist, time_hist)
             if isinstance(y_hat, dict):
@@ -251,7 +285,7 @@ def precompute_predictor_for_corpus(
             pred_all[np.asarray(ts, dtype=np.int64), :] = y_hat.detach().cpu().numpy().astype(np.float32, copy=False)
 
         corpus.set_predictor_prediction(scene_idx, pred_all)
-        if (not quiet) and (pos == 1 or pos % 2000 == 0 or pos == len(scene_indices)):
+        if (not quiet) and (pos == 1 or pos % 10000 == 0 or pos == len(scene_indices)):
             print(f"{now()} [precompute_predictor] scenes={pos}/{len(scene_indices)} last_scene_idx={scene_idx} T={T}")
 
 
@@ -619,7 +653,7 @@ def build_argparser() -> argparse.ArgumentParser:
     # loss
     ap.add_argument("--det_weight", type=float, default=1.0)
     ap.add_argument("--loc_weight", type=float, default=1.0)
-    ap.add_argument("--severity_weight", type=float, default=0.5)
+    ap.add_argument("--severity_weight", type=float, default=1.0)
     ap.add_argument("--pipe_ignore_index", type=int, default=-1)
     ap.add_argument("--label_smoothing", type=float, default=0.0)
 

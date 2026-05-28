@@ -516,6 +516,111 @@ def summarize_metrics(df: pd.DataFrame) -> Dict[str, Any]:
     return out
 
 
+def _mean_col(df: pd.DataFrame, col: str) -> float:
+    if col not in df.columns:
+        return float("nan")
+    return float(pd.to_numeric(df[col], errors="coerce").mean())
+
+
+def _std_col(df: pd.DataFrame, col: str) -> float:
+    if col not in df.columns:
+        return float("nan")
+    return float(pd.to_numeric(df[col], errors="coerce").std(ddof=0))
+
+
+def _frac_true(mask: pd.Series) -> float:
+    if len(mask) <= 0:
+        return float("nan")
+    return float(mask.astype(bool).mean())
+
+
+def build_group_summary(df: pd.DataFrame, group_cols: Sequence[str]) -> pd.DataFrame:
+    """Build compact grouped residual-quality summaries.
+
+    This is mainly for diagnosing whether a predictor works only for a subset
+    of leak pipes. It intentionally keeps both absolute metrics and pairwise
+    old-vs-new win rates, because means can hide pipe-specific failures.
+    """
+    if len(df) == 0:
+        return pd.DataFrame()
+    missing = [c for c in group_cols if c not in df.columns]
+    if missing:
+        raise KeyError(f"Cannot build group summary; missing columns={missing}")
+
+    rows: List[Dict[str, Any]] = []
+    for key, sub in df.groupby(list(group_cols), dropna=False):
+        if not isinstance(key, tuple):
+            key = (key,)
+        row: Dict[str, Any] = {str(c): str(v) for c, v in zip(group_cols, key)}
+        row["n_windows"] = int(len(sub))
+        row["n_scenes"] = int(sub["scene_uid"].nunique()) if "scene_uid" in sub.columns else int(sub["scene_idx"].nunique())
+        row["t_idx_min"] = int(pd.to_numeric(sub["t_idx"], errors="coerce").min()) if "t_idx" in sub.columns else -1
+        row["t_idx_max"] = int(pd.to_numeric(sub["t_idx"], errors="coerce").max()) if "t_idx" in sub.columns else -1
+        row["severity_flow_m3h_mean"] = _mean_col(sub, "severity_flow_m3h")
+        row["weak_oracle_frac_mean"] = _mean_col(sub, "weak_oracle_frac")
+        row["strong_oracle_frac_mean"] = _mean_col(sub, "strong_oracle_frac")
+        row["oracle_res_mean_abs_mean"] = _mean_col(sub, "oracle_res_mean_abs")
+
+        metric_cols = [
+            "old_res_mae_to_oracle",
+            "new_res_mae_to_oracle",
+            "old_res_cosine_to_oracle",
+            "new_res_cosine_to_oracle",
+            "old_res_norm_ratio_to_oracle",
+            "new_res_norm_ratio_to_oracle",
+            "old_false_res_mae_weak_oracle",
+            "new_false_res_mae_weak_oracle",
+            "old_res_mae_to_oracle_strong",
+            "new_res_mae_to_oracle_strong",
+            "old_res_cosine_to_oracle_strong",
+            "new_res_cosine_to_oracle_strong",
+            "old_res_norm_ratio_to_oracle_strong",
+            "new_res_norm_ratio_to_oracle_strong",
+        ]
+        for c in metric_cols:
+            row[f"{c}_mean"] = _mean_col(sub, c)
+            row[f"{c}_std"] = _std_col(sub, c)
+
+        # Old-vs-new pairwise deltas. Negative MAE deltas mean new is better.
+        pair_specs = [
+            ("res_mae_to_oracle", "old_res_mae_to_oracle", "new_res_mae_to_oracle", "lower"),
+            ("res_cosine_to_oracle", "old_res_cosine_to_oracle", "new_res_cosine_to_oracle", "higher"),
+            ("false_res_mae_weak_oracle", "old_false_res_mae_weak_oracle", "new_false_res_mae_weak_oracle", "lower"),
+            ("res_mae_to_oracle_strong", "old_res_mae_to_oracle_strong", "new_res_mae_to_oracle_strong", "lower"),
+            ("res_cosine_to_oracle_strong", "old_res_cosine_to_oracle_strong", "new_res_cosine_to_oracle_strong", "higher"),
+        ]
+        for name, old_c, new_c, direction in pair_specs:
+            if old_c not in sub.columns or new_c not in sub.columns:
+                row[f"delta_{name}_new_minus_old_mean"] = float("nan")
+                row[f"new_better_rate_{name}"] = float("nan")
+                continue
+            old_v = pd.to_numeric(sub[old_c], errors="coerce")
+            new_v = pd.to_numeric(sub[new_c], errors="coerce")
+            valid = old_v.notna() & new_v.notna()
+            delta = new_v[valid] - old_v[valid]
+            row[f"delta_{name}_new_minus_old_mean"] = float(delta.mean()) if len(delta) else float("nan")
+            if direction == "lower":
+                row[f"new_better_rate_{name}"] = _frac_true(new_v[valid] < old_v[valid])
+            else:
+                row[f"new_better_rate_{name}"] = _frac_true(new_v[valid] > old_v[valid])
+
+        rows.append(row)
+
+    out = pd.DataFrame(rows)
+    # Put likely-problematic pipes first: low new cosine, high new MAE, or low win rate.
+    sort_cols = [c for c in [
+        "new_res_cosine_to_oracle_mean",
+        "new_res_mae_to_oracle_mean",
+        "new_better_rate_res_mae_to_oracle",
+    ] if c in out.columns]
+    if sort_cols:
+        ascending = [False if c.endswith("cosine_to_oracle_mean") else True for c in sort_cols]
+        # For diagnostics, lower cosine is worse, so sort cosine ascending.
+        ascending = [True if c == "new_res_cosine_to_oracle_mean" else True for c in sort_cols]
+        out = out.sort_values(sort_cols, ascending=ascending).reset_index(drop=True)
+    return out
+
+
 # -----------------------------------------------------------------------------
 # Plotting
 # -----------------------------------------------------------------------------
@@ -861,7 +966,53 @@ def main() -> None:
     df = pd.DataFrame(metrics_rows)
     metrics_path = out_dir / "metrics.csv"
     df.to_csv(metrics_path, index=False)
+
+    # Per-pipe diagnostics. These are useful when global residual metrics look
+    # good but Detector localization degrades, because a small subset of pipes
+    # with poor predictor residuals can dominate localization failures.
+    pipe_summary = build_group_summary(df, ["pipe_id"]) if len(df) > 0 and "pipe_id" in df.columns else pd.DataFrame()
+    pipe_summary_path = out_dir / "pipe_summary.csv"
+    pipe_summary.to_csv(pipe_summary_path, index=False)
+
+    pipe_bucket_summary = (
+        build_group_summary(df, ["pipe_id", "bucket"])
+        if len(df) > 0 and "pipe_id" in df.columns and "bucket" in df.columns
+        else pd.DataFrame()
+    )
+    pipe_bucket_summary_path = out_dir / "pipe_bucket_summary.csv"
+    pipe_bucket_summary.to_csv(pipe_bucket_summary_path, index=False)
+
+    pipe_severity_summary = (
+        build_group_summary(df, ["pipe_id", "severity_bin"])
+        if len(df) > 0 and "pipe_id" in df.columns and "severity_bin" in df.columns
+        else pd.DataFrame()
+    )
+    pipe_severity_summary_path = out_dir / "pipe_severity_summary.csv"
+    pipe_severity_summary.to_csv(pipe_severity_summary_path, index=False)
+
     summary = summarize_metrics(df) if len(df) > 0 else {"num_windows": 0}
+    if len(pipe_summary) > 0:
+        summary["pipe_summary_files"] = {
+            "pipe_summary": str(pipe_summary_path),
+            "pipe_bucket_summary": str(pipe_bucket_summary_path),
+            "pipe_severity_summary": str(pipe_severity_summary_path),
+        }
+        # Record a few likely-problematic pipes directly in summary.json for a quick glance.
+        problem_cols = [
+            c for c in [
+                "pipe_id",
+                "n_windows",
+                "new_res_mae_to_oracle_mean",
+                "new_res_cosine_to_oracle_mean",
+                "new_res_norm_ratio_to_oracle_mean",
+                "new_better_rate_res_mae_to_oracle",
+                "new_false_res_mae_weak_oracle_mean",
+                "new_res_mae_to_oracle_strong_mean",
+                "new_res_cosine_to_oracle_strong_mean",
+            ] if c in pipe_summary.columns
+        ]
+        summary["worst_pipes_by_new_cosine"] = pipe_summary.nsmallest(20, "new_res_cosine_to_oracle_mean")[problem_cols].to_dict(orient="records") if "new_res_cosine_to_oracle_mean" in pipe_summary.columns else []
+        summary["worst_pipes_by_new_mae"] = pipe_summary.nlargest(20, "new_res_mae_to_oracle_mean")[problem_cols].to_dict(orient="records") if "new_res_mae_to_oracle_mean" in pipe_summary.columns else []
     summary.update(
         {
             "args": vars(args),
@@ -883,7 +1034,18 @@ def main() -> None:
 
     if not args.quiet:
         print(f"{now()} metrics saved to {metrics_path}")
+        print(f"{now()} pipe summary saved to {pipe_summary_path}")
+        print(f"{now()} pipe-bucket summary saved to {pipe_bucket_summary_path}")
+        print(f"{now()} pipe-severity summary saved to {pipe_severity_summary_path}")
         print(f"{now()} summary saved to {out_dir / 'summary.json'}")
+        if len(pipe_summary) > 0 and "new_res_cosine_to_oracle_mean" in pipe_summary.columns:
+            print("\nWorst pipes by new_res_cosine_to_oracle_mean:")
+            show_cols = [c for c in [
+                "pipe_id", "n_windows", "new_res_cosine_to_oracle_mean",
+                "new_res_mae_to_oracle_mean", "new_res_norm_ratio_to_oracle_mean",
+                "new_better_rate_res_mae_to_oracle",
+            ] if c in pipe_summary.columns]
+            print(pipe_summary.nsmallest(min(10, len(pipe_summary)), "new_res_cosine_to_oracle_mean")[show_cols].to_string(index=False))
         if len(df) > 0:
             key_cols = [
                 "old_pred_mae_to_baseline",
