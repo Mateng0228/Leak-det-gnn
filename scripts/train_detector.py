@@ -19,6 +19,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from src.datasets import SensorStandardizer, LeakScenarioCorpus, LeakWindowDataset
 from src.models.predictor import NormalPredictorTCN, NormalPredictorGRU
 from src.models.adaptive_predictor import AdaptivePredictor, build_sensor_static_and_topology
+from src.models.lightweight_predictor import LightweightTCNPredictor
 from src.models.detector import LeakDetector, LeakDetectorLoss
 from src.eval.window_evaluator import PipeDistanceOracle, DetectorEvaluator
 
@@ -76,6 +77,24 @@ def load_predictor(
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     sensor_ids = [str(s) for s in ckpt["sensor_ids"]]
 
+    # New lightweight predictor checkpoint.
+    model_family = str(ckpt.get("model_family", ckpt.get("arch", ""))).lower()
+    if model_family == "lightweight_tcn":
+        model_config = dict(ckpt.get("model_config", {}))
+        if not model_config:
+            raise ValueError("Lightweight predictor checkpoint must contain model_config")
+        model = LightweightTCNPredictor(**model_config)
+        model.load_state_dict(ckpt["model_state_dict"])
+        model.to(device)
+        model.eval()
+        predictor_runtime = {
+            "is_adaptive": False,
+            "is_lightweight": True,
+            "sensor_static": None,
+            "topology_bias": None,
+        }
+        return model, ckpt, predictor_runtime
+
     # New adaptive predictor checkpoint.
     if isinstance(ckpt.get("model_config", None), dict) and "model_state_dict" in ckpt:
         if inp_path is None:
@@ -109,6 +128,7 @@ def load_predictor(
         model.eval()
         predictor_runtime = {
             "is_adaptive": True,
+            "is_lightweight": False,
             "sensor_static": sensor_static.to(device),
             "topology_bias": None if topology_bias is None else topology_bias.to(device),
         }
@@ -126,6 +146,7 @@ def load_predictor(
     model.eval()
     predictor_runtime = {
         "is_adaptive": False,
+        "is_lightweight": False,
         "sensor_static": None,
         "topology_bias": None,
     }
@@ -207,6 +228,8 @@ def build_predictor_outputs_from_segment(
             sensor_static=runtime.get("sensor_static", None),
             topology_bias=runtime.get("topology_bias", None),
         )
+    elif bool(runtime.get("is_lightweight", False)):
+        y_hat = predictor(x, tfeat, ttarget, return_dict=False)
     else:
         y_hat = predictor(x, tfeat)
 
@@ -276,6 +299,8 @@ def precompute_predictor_for_corpus(
                     sensor_static=runtime.get("sensor_static", None),
                     topology_bias=runtime.get("topology_bias", None),
                 )
+            elif bool(runtime.get("is_lightweight", False)):
+                y_hat = predictor(x_hist, time_hist, time_target, return_dict=False)
             else:
                 y_hat = predictor(x_hist, time_hist)
             if isinstance(y_hat, dict):
@@ -285,8 +310,8 @@ def precompute_predictor_for_corpus(
             pred_all[np.asarray(ts, dtype=np.int64), :] = y_hat.detach().cpu().numpy().astype(np.float32, copy=False)
 
         corpus.set_predictor_prediction(scene_idx, pred_all)
-        if (not quiet) and (pos == 1 or pos % 10000 == 0 or pos == len(scene_indices)):
-            print(f"{now()} [precompute_predictor] scenes={pos}/{len(scene_indices)} last_scene_idx={scene_idx} T={T}")
+        # if (not quiet) and (pos == 1 or pos % 100 == 0 or pos == len(scene_indices)):
+        #     print(f"{now()} [precompute_predictor] scenes={pos}/{len(scene_indices)} last_scene_idx={scene_idx} T={T}")
 
 
 def prepare_detector_inputs(

@@ -21,6 +21,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from src.datasets import SensorStandardizer, LeakScenarioCorpus
 from src.models.predictor import NormalPredictorTCN, NormalPredictorGRU
 from src.models.adaptive_predictor import AdaptivePredictor, build_sensor_static_and_topology
+from src.models.lightweight_predictor import LightweightTCNPredictor
 
 
 # -----------------------------------------------------------------------------
@@ -123,6 +124,29 @@ def load_predictor_for_compare(
     sensor_ids = [str(s) for s in ckpt["sensor_ids"]]
     standardizer = _standardizer_from_ckpt(ckpt, name=name)
 
+    model_family = str(ckpt.get("model_family", "")).lower().strip()
+
+    # LightweightTCNPredictor checkpoint.
+    if model_family == "lightweight_tcn":
+        if not isinstance(ckpt.get("model_config", None), dict) or "model_state_dict" not in ckpt:
+            raise KeyError(f"{name} lightweight predictor checkpoint must contain model_config and model_state_dict")
+        model_config = dict(ckpt["model_config"])
+        model = LightweightTCNPredictor(**model_config)
+        model.load_state_dict(ckpt["model_state_dict"])
+        model.to(device)
+        model.eval()
+        runtime = {
+            "name": name,
+            "is_adaptive": False,
+            "is_lightweight": True,
+            "sensor_ids": sensor_ids,
+            "standardizer": standardizer,
+            "sensor_static": None,
+            "topology_bias": None,
+            "model_family": model_family,
+        }
+        return model, ckpt, runtime
+
     # New AdaptivePredictor checkpoint.
     if isinstance(ckpt.get("model_config", None), dict) and "model_state_dict" in ckpt:
         model_config = dict(ckpt["model_config"])
@@ -153,6 +177,7 @@ def load_predictor_for_compare(
         runtime = {
             "name": name,
             "is_adaptive": True,
+            "is_lightweight": False,
             "sensor_ids": sensor_ids,
             "standardizer": standardizer,
             "sensor_static": sensor_static.to(device),
@@ -183,6 +208,7 @@ def load_predictor_for_compare(
         "sensor_static": None,
         "topology_bias": None,
         "arch": arch,
+        "is_lightweight": False,
     }
     return model, ckpt, runtime
 
@@ -234,6 +260,8 @@ def predict_full_scene_raw(
                 sensor_static=runtime.get("sensor_static", None),
                 topology_bias=runtime.get("topology_bias", None),
             )
+        elif bool(runtime.get("is_lightweight", False)):
+            y_hat = model(x_hist, time_hist, time_target, return_dict=False)
         else:
             y_hat = model(x_hist, time_hist)
 

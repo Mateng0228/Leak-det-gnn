@@ -2,14 +2,14 @@
 #   --config configs/sim_LTA.yaml \
 #   --output_root data/simulate/L-TOWN-A/normal/dataset_v1 \
 #   --n_windows 200
-# python -u src/data_gen/predictor_generation.py \
-#   --config configs/sim_LTA.yaml \
-#   --output_root data/simulate/L-TOWN-A/predictor/pretrain_normal_2400x1d \
-#   --n_scenarios 2400 \
-#   --onset_pipe_coverage_ratio 1.0 --onset_pipe_sample_mode random \
-#   --pre_list 1d --post_list 6h \
-#   --num_workers 20 \
-#   --seed 42 
+python -u src/data_gen/predictor_generation.py \
+  --config configs/sim_LTA.yaml \
+  --output_root data/simulate/L-TOWN-A/predictor/pretrain_normal_200x14d \
+  --n_scenarios 200 --disable_onset \
+  --pre_list 14d --post_list 0h \
+  --num_workers 20 \
+  --groups_per_shard 100 \
+  --seed 42 
 
 
 # python -u src/data_gen/leak_generation.py \
@@ -57,7 +57,6 @@
 #   --epochs 10 --seed 42 --log_every 500
 
 
-
 # # --sample_source noleak \
 # python tests/compare_predictor_outputs.py \
 #   --data_root data/simulate/L-TOWN-A/leakage/single_sc36 \
@@ -69,34 +68,39 @@
 #   --l_pred 36 \
 #   --l_det 36 \
 #   --time_length 2.0 \
-#   --out_dir results/Analysis/predictor_compare
+#   --out_dir results/Analysis/temp
 
-# python -u scripts/train_apt_predictor.py \
+
+# python -u scripts/train_lightweight_predictor.py \
 #   --data_path data/simulate/L-TOWN-A/predictor/pretrain_normal_2400x1d \
-#   --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
 #   --train_scene_count 1800 --val_scene_count 300 --test_scene_count 300 \
-#   --train_samples_clean 32 --train_samples_cross_onset 32 --train_samples_post_onset 32 \
-#   --eval_stride 4 --best_metric balanced_mae \
+#   --train_samples_clean 64 --train_samples_cross_onset 0 --train_samples_post_onset 0 \
+#   --output_mode absolute --adapter_dim 0 \
 #   --adapt_mode full \
-#   --lambda_base 0 --lambda_corr 0.01 --lambda_gate_clean 0.01 \
-#   --prediction_mode persistence --attention_mode topology --gate_mode learned --trend_channels dev,dx,cum \
-#   --best_suffix persistence12 \
-#   --epochs 12 --seed 101
+#   --eval_stride 4 --best_metric clean_mae \
+#   --epochs 8 --seed 42 --log_every 500
 
-# python -u scripts/train_apt_predictor.py \
+
+
+
+# python -u scripts/train_lightweight_predictor.py \
 #   --data_path data/simulate/L-TOWN-A/predictor/pretrain_normal_2400x1d \
-#   --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
 #   --train_scene_count 1800 --val_scene_count 300 --test_scene_count 300 \
-#   --train_samples_clean 32 --train_samples_cross_onset 32 --train_samples_post_onset 32 \
-#   --eval_stride 4 --best_metric balanced_mae \
-#   --adapt_mode full \
-#   --lambda_base 0 --lambda_corr 0.01 --lambda_gate_clean 0.01 \
-#   --prediction_mode persistence --attention_mode topology --gate_mode learned --trend_channels dev,dx,cum \
-#   --epochs 10 --seed 42
+#   --train_samples_clean 64 --train_samples_cross_onset 0 --train_samples_post_onset 0 \
+#   --output_mode absolute --adapter_dim 0 \
+#   --loss_type mse \
+#   --input_source observed --target_source known_state_gt \
+#   --eval_stride 4 --best_metric clean_rmse \
+#   --best_suffix baseline \
+#   --epochs 8 --seed 101 --quiet
+# python -u scripts/train_detector.py \
+#   --data_root data/simulate/L-TOWN-A/leakage/single_sc36 \
+#   --predictor_ckpt results/Tmp/best_baseline.pt \
+#   --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+#   --residual_sources predictor --precompute_predictor \
+#   --train_scene_count 24 --val_scene_count 6 --test_scene_count 6 --leak_samples_per_scene 30 --noleak_samples_per_scene 15 \
+#   --det_weight 1.0 --loc_weight 1.0 --severity_weight 0.5 \
+#   --eval_stride 8 --test_stride 8 \
+#   --select_metric success_at_300 \
+#   --epochs 10 --seed 42 --log_every 500 --quiet
 
-python scripts/train_detector.py \
-  --compare_standardizers \
-  --old_predictor_ckpt results/L-TOWN-A/predictor_v1.ckpt \
-  --new_predictor_ckpt results/Tmp/best.pt \
-  --topk 20 \
-  --out_csv results/standardizer_compare.csv

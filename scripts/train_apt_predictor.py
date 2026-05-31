@@ -1,3 +1,15 @@
+'''
+python -u scripts/train_apt_predictor.py \
+  --data_path data/simulate/L-TOWN-A/predictor/pretrain_normal_2400x1d \
+  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --train_scene_count 1800 --val_scene_count 300 --test_scene_count 300 \
+  --train_samples_clean 32 --train_samples_cross_onset 32 --train_samples_post_onset 32 \
+  --eval_stride 4 --best_metric balanced_mae \
+  --adapt_mode full \
+  --lambda_base 0 --lambda_corr 0.01 --lambda_gate_clean 0.01 \
+  --prediction_mode persistence --attention_mode topology --gate_mode learned --trend_channels dev,dx,cum \
+  --epochs 10 --seed 42
+'''
 from __future__ import annotations
 import os
 import sys
