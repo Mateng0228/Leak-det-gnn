@@ -53,26 +53,6 @@ def move_batch_to_device(batch: Dict[str, Any], device: torch.device) -> Dict[st
     return out
 
 
-def parse_bucket_weights(text: Optional[str]) -> Dict[str, float]:
-    if not text:
-        return {}
-    p = Path(text)
-    if p.exists():
-        with p.open("r", encoding="utf-8") as f:
-            obj = json.load(f)
-        return {str(k): float(v) for k, v in obj.items()}
-    out: Dict[str, float] = {}
-    for part in text.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        if "=" not in part:
-            raise ValueError(f"Invalid bucket weight item: {part!r}; expected bucket=value")
-        k, v = part.split("=", 1)
-        out[str(k).strip()] = float(v)
-    return out
-
-
 def now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -167,24 +147,6 @@ def _infer_sensor_ids_from_predictor_rows(rows: Sequence[Dict[str, Any]]) -> Lis
 # -----------------------------------------------------------------------------
 # Dataset construction and splitting
 # -----------------------------------------------------------------------------
-def build_bucket_samples(args: argparse.Namespace) -> Dict[str, int]:
-    bucket: Dict[str, int] = {}
-    if args.train_samples_clean > 0:
-        bucket["clean"] = int(args.train_samples_clean)
-    if args.train_samples_onset > 0:
-        if args.train_samples_cross_onset > 0 or args.train_samples_post_onset > 0:
-            raise ValueError("Use either --train_samples_onset or --train_samples_cross_onset/--train_samples_post_onset, not both")
-        bucket["onset"] = int(args.train_samples_onset)
-    else:
-        if args.train_samples_cross_onset > 0:
-            bucket["cross_onset"] = int(args.train_samples_cross_onset)
-        if args.train_samples_post_onset > 0:
-            bucket["post_onset"] = int(args.train_samples_post_onset)
-    if args.train_samples_stable > 0:
-        bucket["stable"] = int(args.train_samples_stable)
-    return bucket
-
-
 def split_scene_indices(num_scenes: int, train_count: int, val_count: int, test_count: int, seed: int) -> Tuple[List[int], List[int], List[int]]:
     train_count = int(train_count)
     val_count = int(val_count)
@@ -207,24 +169,7 @@ def split_scene_indices(num_scenes: int, train_count: int, val_count: int, test_
 # Training and evaluation
 # -----------------------------------------------------------------------------
 def batch_forward(model: torch.nn.Module, batch: Dict[str, Any]) -> Dict[str, torch.Tensor]:
-    return model(
-        batch["x_hist"],
-        batch["time_hist"],
-        batch.get("time_target"),
-        return_dict=True,
-    )
-
-
-def _bucket_list(batch: Dict[str, Any], B: int) -> List[str]:
-    b = batch.get("bucket")
-    if isinstance(b, str):
-        return [b] * B
-    if isinstance(b, (list, tuple)):
-        return [str(x) for x in b]
-    try:
-        return [str(x) for x in list(b)]
-    except Exception:
-        return ["unknown"] * B
+    return model(batch["x_hist"], batch["time_hist"], return_dict=True)
 
 
 @torch.no_grad()
@@ -241,11 +186,6 @@ def evaluate(
     totals: Dict[str, float] = defaultdict(float)
     n_batches = 0
     n_samples = 0
-    bucket_sum_abs: Dict[str, float] = defaultdict(float)
-    bucket_sum_sq: Dict[str, float] = defaultdict(float)
-    bucket_count: Dict[str, int] = defaultdict(int)
-    diag: Dict[str, float] = defaultdict(float)
-    diag_count = 0
     pred_sum_abs = 0.0
     pred_sum_sq = 0.0
 
@@ -260,14 +200,6 @@ def evaluate(
             std_mean_t = torch.as_tensor(standardizer.mean, device=x.device, dtype=x.dtype)
             std_std_t = torch.as_tensor(standardizer.std, device=x.device, dtype=x.dtype)
         return x * std_std_t[None, :] + std_mean_t[None, :]
-
-    def delta_to_raw_pressure(x: torch.Tensor) -> torch.Tensor:
-        nonlocal std_std_t
-        if standardizer is None:
-            return x
-        if std_std_t is None or std_std_t.device != x.device or std_std_t.dtype != x.dtype:
-            std_std_t = torch.as_tensor(standardizer.std, device=x.device, dtype=x.dtype)
-        return x * std_std_t[None, :]
 
     autocast_enabled = bool(amp and device.type == "cuda")
     for batch in loader:
@@ -286,49 +218,20 @@ def evaluate(
         target = batch["y"].to(device=pred.device, dtype=pred.dtype)
         pred_raw = to_raw_pressure(pred)
         target_raw = to_raw_pressure(target)
-        abs_per_sample = (pred_raw - target_raw).abs().mean(dim=1)
-        sq_per_sample = (pred_raw - target_raw).pow(2).mean(dim=1)
+        err_raw = pred_raw - target_raw
+        abs_per_sample = err_raw.abs().mean(dim=1)
+        sq_per_sample = err_raw.pow(2).mean(dim=1)
         pred_sum_abs += float(abs_per_sample.detach().sum().cpu().item())
         pred_sum_sq += float(sq_per_sample.detach().sum().cpu().item())
-
-        buckets = _bucket_list(batch, B)
-        for i, bucket in enumerate(buckets):
-            bucket_sum_abs[bucket] += float(abs_per_sample[i].detach().cpu().item())
-            bucket_sum_sq[bucket] += float(sq_per_sample[i].detach().cpu().item())
-            bucket_count[bucket] += 1
-
-        delta = out.get("delta")
-        if delta is not None:
-            delta_raw = delta_to_raw_pressure(delta.detach())
-            diag["mean_abs_delta_raw"] += float(delta_raw.abs().mean().cpu().item())
-        scale = out.get("sensor_affine_scale")
-        bias = out.get("sensor_affine_bias")
-        if scale is not None and bias is not None:
-            scale = scale.detach().to(device=pred.device, dtype=pred.dtype)
-            bias_raw = delta_to_raw_pressure(bias.detach().to(device=pred.device, dtype=pred.dtype).unsqueeze(0)).squeeze(0)
-            diag["calib_scale_abs_dev"] += float((scale - 1.0).abs().mean().cpu().item())
-            diag["calib_bias_abs_raw"] += float(bias_raw.abs().mean().cpu().item())
-        diag_count += 1
 
     out_metrics: Dict[str, float] = {}
     denom_batches = max(n_batches, 1)
     for k, v in totals.items():
         out_metrics[k] = v / denom_batches
-    for k, v in diag.items():
-        out_metrics[k] = v / max(diag_count, 1)
     total_n = max(n_samples, 1)
-    if n_samples > 0:
-        out_metrics["mae_raw"] = pred_sum_abs / total_n
-        out_metrics["rmse_raw"] = math.sqrt(pred_sum_sq / total_n)
-    for bucket, cnt in bucket_count.items():
-        if cnt <= 0:
-            continue
-        out_metrics[f"mae_raw_{bucket}"] = bucket_sum_abs[bucket] / cnt
-        out_metrics[f"rmse_raw_{bucket}"] = math.sqrt(bucket_sum_sq[bucket] / cnt)
-        out_metrics[f"n_{bucket}"] = float(cnt)
-    out_metrics["n_samples"] = float(n_samples)
+    out_metrics["mae_raw"] = pred_sum_abs / total_n
+    out_metrics["rmse_raw"] = math.sqrt(pred_sum_sq / total_n)
     return out_metrics
-
 
 def _fmt_metric(metrics: Dict[str, float], key: str) -> str:
     val = metrics.get(key, float("nan"))
@@ -338,140 +241,43 @@ def _fmt_metric(metrics: Dict[str, float], key: str) -> str:
 
 
 def format_eval_metrics(prefix: str, metrics: Dict[str, float]) -> List[str]:
-    line1 = (
+    line = (
         f"{prefix} "
-        f"pred_mae_raw={_fmt_metric(metrics, 'mae_raw')} "
-        f"pred_rmse_raw={_fmt_metric(metrics, 'rmse_raw')} "
         f"loss={_fmt_metric(metrics, 'loss')} "
-        f"loss_pred={_fmt_metric(metrics, 'loss_pred')}"
+        f"mae_raw={_fmt_metric(metrics, 'mae_raw')} "
+        f"rmse_raw={_fmt_metric(metrics, 'rmse_raw')}"
     )
-    line2 = (
-        f"{prefix} diag: "
-        f"delta_abs_raw={_fmt_metric(metrics, 'mean_abs_delta_raw')} "
-        f"calib_scale_abs_dev={_fmt_metric(metrics, 'calib_scale_abs_dev')} "
-        f"calib_bias_abs_raw={_fmt_metric(metrics, 'calib_bias_abs_raw')}"
-    )
+    return [line]
 
-    ordered = ["clean", "cross_onset", "post_onset", "stable"]
-    seen = set(ordered)
-    extra = sorted(
-        k[len("mae_raw_"):] for k in metrics
-        if k.startswith("mae_raw_") and k[len("mae_raw_"):] not in seen
-    )
-    parts: List[str] = []
-    for bucket in ordered + extra:
-        n_key = f"n_{bucket}"
-        if n_key not in metrics:
-            continue
-        parts.append(
-            f"{bucket}(mae_raw={_fmt_metric(metrics, f'mae_raw_{bucket}')},"
-            f"rmse_raw={_fmt_metric(metrics, f'rmse_raw_{bucket}')},"
-            f"n={int(metrics.get(n_key, 0.0))})"
-        )
-    line3 = f"{prefix} segments: " + (" | ".join(parts) if parts else "none")
-    return [line1, line2, line3]
-
-
-def _mean_available_metric(metrics: Dict[str, float], keys: Sequence[str], *, metric_name: str) -> float:
-    vals: List[float] = []
-    missing: List[str] = []
-    for key in keys:
-        if key not in metrics:
-            missing.append(key)
-            continue
-        val = float(metrics[key])
-        if math.isfinite(val):
-            vals.append(val)
-    if not vals:
-        raise KeyError(
-            f"Cannot resolve best_metric={metric_name!r}; none of the required metrics are available. "
-            f"Missing keys: {missing}"
-        )
-    return float(sum(vals) / len(vals))
 
 
 def resolve_best_metric(metrics: Dict[str, float], best_metric: str) -> float:
     """Resolve scalar metric used for best-checkpoint selection.
 
-    Names without explicit suffix use raw-pressure metrics by default.
-    Examples: loss, pred_mae, pred_rmse, clean_mae, onset_mae, balanced_mae.
+    Supported metrics:
+      - loss
+      - mae / mae_raw
+      - rmse / rmse_raw
     """
     name = str(best_metric).strip().lower()
     if not name:
         raise ValueError("best_metric must be a non-empty string")
 
-    name = name.replace("post_ontset", "post_onset")
-    name = name.replace("_pred_", "_")
-    if name.startswith("pred_"):
-        name = name[len("pred_"):]
-
-    if name in metrics:
-        val = float(metrics[name])
-        if not math.isfinite(val):
-            raise ValueError(f"best_metric={best_metric!r} resolved to non-finite value: {val}")
-        return val
-
-    scale = "raw"
-    if name.endswith("_raw"):
-        name = name[:-4]
-    elif name.endswith("_std"):
-        name = name[:-4]
-        scale = "std"
-
     if name == "loss":
-        if "loss" not in metrics:
-            raise KeyError("best_metric='loss' requested, but metrics does not contain 'loss'")
-        return float(metrics["loss"])
-
-    if name.endswith("_mae"):
-        kind = "mae"
-        target = name[:-4]
-    elif name.endswith("_rmse"):
-        kind = "rmse"
-        target = name[:-5]
+        key = "loss"
+    elif name in {"mae", "mae_raw"}:
+        key = "mae_raw"
+    elif name in {"rmse", "rmse_raw"}:
+        key = "rmse_raw"
     else:
-        raise ValueError(
-            f"Unknown best_metric={best_metric!r}. Examples: loss, pred_mae, pred_rmse, "
-            "clean_mae, cross_onset_mae, post_onset_mae, onset_mae, balanced_mae."
-        )
+        raise ValueError(f"Unknown best_metric={best_metric!r}. Valid: loss, mae, rmse.")
 
-    if scale != "raw":
-        raise ValueError(
-            f"best_metric={best_metric!r} requests {scale!r} scale, but this training script "
-            "currently records raw-pressure validation metrics for best-checkpoint selection."
-        )
-
-    if target in ("", "pred", "overall"):
-        key = f"{kind}_raw"
-        if key not in metrics:
-            raise KeyError(f"best_metric={best_metric!r} resolved to missing metric key {key!r}")
-        return float(metrics[key])
-
-    if target in {"clean", "cross_onset", "post_onset", "stable"}:
-        key = f"{kind}_raw_{target}"
-        if key not in metrics:
-            raise KeyError(f"best_metric={best_metric!r} resolved to missing metric key {key!r}")
-        return float(metrics[key])
-
-    if target == "onset":
-        return _mean_available_metric(
-            metrics,
-            [f"{kind}_raw_cross_onset", f"{kind}_raw_post_onset"],
-            metric_name=best_metric,
-        )
-
-    if target == "balanced":
-        return _mean_available_metric(
-            metrics,
-            [f"{kind}_raw_clean", f"{kind}_raw_cross_onset", f"{kind}_raw_post_onset"],
-            metric_name=best_metric,
-        )
-
-    raise ValueError(
-        f"Unknown best_metric={best_metric!r}. Examples: loss, pred_mae, pred_rmse, "
-        "clean_mae, cross_onset_mae, post_onset_mae, onset_mae, balanced_mae."
-    )
-
+    if key not in metrics:
+        raise KeyError(f"best_metric={best_metric!r} resolved to missing metric key {key!r}")
+    val = float(metrics[key])
+    if not math.isfinite(val):
+        raise ValueError(f"best_metric={best_metric!r} resolved to non-finite value: {val}")
+    return val
 
 def train_one_epoch(
     *,
@@ -513,7 +319,7 @@ def train_one_epoch(
         else:
             msg = f"{prefix} batch {n_batches}/{total_batches}"
         interval_avg: Dict[str, float] = {k: v / float(interval_batches) for k, v in interval_totals.items()}
-        for key in ("loss", "loss_pred", "loss_delta", "loss_calibration"):
+        for key in ("loss", "loss_pred"):
             if key in interval_avg:
                 msg += f" {key}={interval_avg[key]:.6f}"
         log_print(msg, quiet=quiet)
@@ -582,22 +388,6 @@ def get_model_state_from_checkpoint(ckpt: Dict[str, Any]) -> Dict[str, torch.Ten
     raise KeyError("Checkpoint does not contain 'model_state_dict' or 'model_state'")
 
 
-def get_optimizer_state_from_checkpoint(ckpt: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    if "optimizer_state_dict" in ckpt:
-        return ckpt["optimizer_state_dict"]
-    if "optimizer_state" in ckpt:
-        return ckpt["optimizer_state"]
-    return None
-
-
-def get_best_metric_from_checkpoint(ckpt: Dict[str, Any]) -> float:
-    if "best_metric" in ckpt:
-        return float(ckpt["best_metric"])
-    if "best_val_loss" in ckpt:
-        return float(ckpt["best_val_loss"])
-    return float("inf")
-
-
 def make_model_config_from_args(args: argparse.Namespace, *, num_sensors: int) -> Dict[str, Any]:
     return {
         "num_sensors": int(num_sensors),
@@ -606,10 +396,6 @@ def make_model_config_from_args(args: argparse.Namespace, *, num_sensors: int) -
         "kernel_size": int(args.kernel_size),
         "num_blocks": int(args.num_blocks),
         "dropout": float(args.dropout),
-        "output_mode": str(args.output_mode),
-        "adapter_dim": int(args.adapter_dim),
-        "use_sensor_calibration": bool(args.use_sensor_calibration),
-        "delta_scale_init": float(args.delta_scale_init),
     }
 
 
@@ -617,14 +403,12 @@ def save_checkpoint(
     path: str | Path,
     *,
     model: torch.nn.Module,
-    optimizer: Optional[torch.optim.Optimizer],
     epoch: int,
     best_metric: float,
     sensor_ids: Sequence[str],
     standardizer_mean: Optional[np.ndarray],
     standardizer_std: Optional[np.ndarray],
     model_config: Dict[str, Any],
-    include_optimizer: bool = False,
     best_metric_name: str = "",
 ) -> None:
     path = Path(path)
@@ -641,8 +425,6 @@ def save_checkpoint(
         "standardizer_std": None if standardizer_std is None else np.asarray(standardizer_std, dtype=np.float32),
         "model_config": dict(model_config),
     }
-    if include_optimizer and optimizer is not None:
-        ckpt["optimizer_state_dict"] = optimizer.state_dict()
     torch.save(ckpt, str(path))
 
 
@@ -654,23 +436,18 @@ def build_argparser() -> argparse.ArgumentParser:
 
     # Data.
     p.add_argument("--data_path", type=str, required=True, help="Predictor dataset directory containing manifest.jsonl and HDF5 shards.")
-    p.add_argument("--train_scene_count", type=int, required=True)
-    p.add_argument("--val_scene_count", type=int, required=True)
-    p.add_argument("--test_scene_count", type=int, default=0)
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--input_source", type=str, default="observed", choices=["observed", "observed_gt", "known_state", "known_state_gt"])
-    p.add_argument("--target_source", type=str, default="known_state", choices=["observed", "observed_gt", "known_state", "known_state_gt"])
-
-    # Standardizer.
-    p.add_argument("--no_standardize", action="store_true", help="Disable pressure standardization when training from scratch. Ignored when a checkpoint carries a standardizer.")
+    p.add_argument("--target_source", type=str, default="known_state_gt", choices=["observed", "observed_gt", "known_state", "known_state_gt"])
 
     # Dataset/window.
     p.add_argument("--window_steps", type=int, default=36)
-    p.add_argument("--train_samples_clean", type=int, default=32)
-    p.add_argument("--train_samples_cross_onset", type=int, default=32)
-    p.add_argument("--train_samples_post_onset", type=int, default=32)
-    p.add_argument("--train_samples_onset", type=int, default=0, help="Aggregate onset sampling. Mutually exclusive with cross/post onset sample args.")
-    p.add_argument("--train_samples_stable", type=int, default=0)
+    p.add_argument("--train_scene_count", type=int, required=True)
+    p.add_argument("--val_scene_count", type=int, required=True)
+    p.add_argument("--test_scene_count", type=int, required=True)
+    p.add_argument("--sampling_mode", type=str, default="epoch_random", choices=["scene_balanced", "epoch_random"])
+    p.add_argument("--samples_per_scene", type=int, default=32, help="Used when --sampling_mode=scene_balanced.")
+    p.add_argument("--samples_per_epoch", type=int, default=100000, help="Used when --sampling_mode=epoch_random.")
     p.add_argument("--eval_stride", type=int, default=4)
 
     # Model.
@@ -678,21 +455,10 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--kernel_size", type=int, default=3)
     p.add_argument("--num_blocks", type=int, default=4)
     p.add_argument("--dropout", type=float, default=0.1)
-    p.add_argument("--output_mode", type=str, default="absolute", choices=["absolute", "delta"])
-    p.add_argument("--adapter_dim", type=int, default=0)
-    p.add_argument("--use_sensor_calibration", action="store_true")
-    p.add_argument("--delta_scale_init", type=float, default=1.0)
-    p.add_argument("--adapt_mode", type=str, default="full", choices=["full", "calibration", "adapter", "state_adapter", "head", "state_head", "last_blocks"])
-    p.add_argument("--last_n_tcn_blocks", type=int, default=1)
-    p.add_argument("--train_adapter_in_calibration", action="store_true")
 
     # Loss.
-    p.add_argument("--loss_type", type=str, default="huber", choices=["huber", "smooth_l1", "mse", "l1"])
+    p.add_argument("--loss_type", type=str, default="mse", choices=["huber", "smooth_l1", "mse", "l1"])
     p.add_argument("--huber_delta", type=float, default=1.0)
-    p.add_argument("--lambda_pred", type=float, default=1.0)
-    p.add_argument("--lambda_delta", type=float, default=0.0)
-    p.add_argument("--lambda_calibration", type=float, default=0.0)
-    p.add_argument("--bucket_weights", type=str, default="", help="JSON file or comma string like clean=1,cross_onset=1,post_onset=1.5")
 
     # Optimization.
     p.add_argument("--epochs", type=int, default=20)
@@ -706,12 +472,10 @@ def build_argparser() -> argparse.ArgumentParser:
 
     # Checkpoint/logging.
     p.add_argument("--save_dir", type=str, default="results/Tmp")
-    p.add_argument("--checkpoint", type=str, default="", help="Model checkpoint to initialize from or resume from when --resume is set.")
-    p.add_argument("--resume", action="store_true")
-    p.add_argument("--non_strict_load", action="store_true")
+    p.add_argument("--checkpoint", type=str, default="", help="Optional lightweight predictor checkpoint to initialize from. Uses its sensor_ids, standardizer, and model_config.")
     p.add_argument("--log_every", type=int, default=0, help="Print average training loss every N batches within each epoch. 0 disables batch-level logging.")
     p.add_argument("--quiet", action="store_true", help="Suppress all progress logs except the final test result.")
-    p.add_argument("--best_metric", type=str, default="balanced_mae", help="Metric for best checkpoint selection. Examples: loss, pred/clean/cross_onset/post_onset/onset/balanced_mae/rmse.")
+    p.add_argument("--best_metric", type=str, default="rmse", help="Metric for best checkpoint selection. Valid: loss, mae, rmse.")
     p.add_argument("--best_suffix", type=str, default="", help="Optional suffix for best checkpoint name. Empty -> best.pt; e.g. 'abs' -> best_abs.pt.")
 
     # Reserved for future observation mode.
@@ -735,19 +499,21 @@ def main() -> None:
 
     ckpt: Optional[Dict[str, Any]] = None
     ckpt_model_config: Optional[Dict[str, Any]] = None
+    checkpoint_has_standardizer = False
     if args.checkpoint:
         ckpt = load_checkpoint_object(args.checkpoint)
         if "sensor_ids" not in ckpt:
             raise KeyError("Checkpoint must contain 'sensor_ids' so the current data can be reordered consistently")
+        if "model_config" not in ckpt or ckpt.get("model_config") is None:
+            raise KeyError("Checkpoint must contain 'model_config' for strict lightweight predictor loading")
         sensor_ids = [str(s) for s in ckpt["sensor_ids"]]
-        ckpt_model_config = dict(ckpt.get("model_config", {})) if ckpt.get("model_config") is not None else None
-        log_print(f"[checkpoint] using sensor_ids and standardizer convention from {args.checkpoint}", quiet=args.quiet)
+        ckpt_model_config = dict(ckpt["model_config"])
+        log_print(f"[checkpoint] using sensor_ids, model_config, and standardizer convention from {args.checkpoint}", quiet=args.quiet)
     else:
         rows = _manifest_rows_with_root(data_path, manifest_name)
         sensor_ids = _infer_sensor_ids_from_predictor_rows(rows)
         log_print(f"[data] inferred {len(sensor_ids)} sensor ids from {data_path}", quiet=args.quiet)
 
-    standardizer = None
     std_mean: Optional[np.ndarray] = None
     std_std: Optional[np.ndarray] = None
     if ckpt is not None:
@@ -756,34 +522,35 @@ def main() -> None:
         if std_mean_obj is not None and std_std_obj is not None:
             std_mean = np.asarray(std_mean_obj, dtype=np.float32)
             std_std = np.asarray(std_std_obj, dtype=np.float32)
-            if args.no_standardize:
-                log_print("[standardizer] WARNING: --no_standardize was set, but checkpoint contains a standardizer; using checkpoint standardizer for consistency", quiet=args.quiet)
-            standardizer = SensorStandardizer(mean=std_mean, std=std_std)
+            checkpoint_has_standardizer = True
             log_print("[standardizer] loaded from checkpoint", quiet=args.quiet)
-        elif not args.no_standardize:
-            log_print("[standardizer] checkpoint has no standardizer; continuing without standardization", quiet=args.quiet)
-    else:
-        if not args.no_standardize:
-            std_mean, std_std, stats_sensor_ids = compute_sensor_stats(data_path, sensor_ids, manifest_name=manifest_name, source="known_state_gt", fallback_source="known_state")
-            if stats_sensor_ids != sensor_ids:
-                raise ValueError("Internal sensor id mismatch while computing standardizer")
-            standardizer = SensorStandardizer(mean=std_mean, std=std_std)
-            log_print(f"[standardizer] computed from {data_path} using known_state_gt fallback known_state", quiet=args.quiet)
-        else:
-            log_print("[standardizer] disabled", quiet=args.quiet)
+
+    if std_mean is None or std_std is None:
+        std_mean, std_std, stats_sensor_ids = compute_sensor_stats(
+            data_path,
+            sensor_ids,
+            manifest_name=manifest_name,
+            source="known_state_gt",
+            fallback_source="known_state",
+        )
+        if stats_sensor_ids != sensor_ids:
+            raise ValueError("Internal sensor id mismatch while computing standardizer")
+        log_print(f"[standardizer] computed from {data_path} using known_state_gt fallback known_state", quiet=args.quiet)
+    standardizer = SensorStandardizer(mean=std_mean, std=std_std)
 
     corpus = PredictorScenarioCorpus.from_manifest(data_path, manifest_name=manifest_name, sensor_ids=sensor_ids, standardizer=standardizer)
     num_scenes = len(corpus.scene_ids)
     train_idx, val_idx, test_idx = split_scene_indices(num_scenes, args.train_scene_count, args.val_scene_count, args.test_scene_count, args.seed)
     log_print(f"[data] scenes total={num_scenes}, train={len(train_idx)}, val={len(val_idx)}, test={len(test_idx)}", quiet=args.quiet)
 
-    bucket_samples = build_bucket_samples(args)
     train_ds = PredictorWindowDataset(
         corpus,
         train_idx,
         window_steps=args.window_steps,
         train_mode=True,
-        bucket_samples_per_scene=bucket_samples,
+        sampling_mode=args.sampling_mode,
+        samples_per_scene=args.samples_per_scene,
+        samples_per_epoch=args.samples_per_epoch,
         eval_stride=args.eval_stride,
         input_source=args.input_source,
         target_source=args.target_source,
@@ -809,7 +576,7 @@ def main() -> None:
         target_source=args.target_source,
         seed=args.seed,
     ) if test_idx else None
-    log_print(f"[dataset] train_samples={len(train_ds)}, val_samples={0 if val_ds is None else len(val_ds)}, test_samples={0 if test_ds is None else len(test_ds)}", quiet=args.quiet)
+    log_print(f"[dataset] sampling_mode={args.sampling_mode} train_samples={len(train_ds)}, val_samples={0 if val_ds is None else len(val_ds)}, test_samples={0 if test_ds is None else len(test_ds)}", quiet=args.quiet)
 
     device = torch.device(args.device)
     if ckpt_model_config:
@@ -821,56 +588,41 @@ def main() -> None:
         model_config = make_model_config_from_args(args, num_sensors=len(sensor_ids))
 
     model = LightweightTCNPredictor(**model_config).to(device)
-    criterion = LightweightPredictorLoss(
-        loss_type=args.loss_type,
-        huber_delta=args.huber_delta,
-        lambda_pred=args.lambda_pred,
-        lambda_delta=args.lambda_delta,
-        lambda_calibration=args.lambda_calibration,
-        bucket_weights=parse_bucket_weights(args.bucket_weights),
-    ).to(device)
+    criterion = LightweightPredictorLoss(loss_type=args.loss_type, huber_delta=args.huber_delta).to(device)
 
-    start_epoch = 1
     best_metric = float("inf")
     if ckpt is not None:
-        model.load_state_dict(get_model_state_from_checkpoint(ckpt), strict=not bool(args.non_strict_load))
-        if args.resume:
-            start_epoch = int(ckpt.get("epoch", -1)) + 1
-            best_metric = get_best_metric_from_checkpoint(ckpt)
-            log_print(f"[checkpoint] resumed model from {args.checkpoint}, start_epoch={start_epoch}, best_metric={best_metric:.6g}", quiet=args.quiet)
-        else:
-            log_print(f"[checkpoint] initialized model weights from {args.checkpoint}", quiet=args.quiet)
+        model.load_state_dict(get_model_state_from_checkpoint(ckpt), strict=True)
+        log_print(f"[checkpoint] initialized model weights from {args.checkpoint}", quiet=args.quiet)
 
-    model.set_adapt_mode(args.adapt_mode, train_adapter_in_calibration=args.train_adapter_in_calibration, last_n_tcn_blocks=args.last_n_tcn_blocks)
-    log_print(f"[model] adapt_mode={args.adapt_mode}, params={model.trainable_parameter_summary()}", quiet=args.quiet)
-    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr, weight_decay=args.weight_decay)
-    if args.resume and ckpt is not None:
-        opt_state = get_optimizer_state_from_checkpoint(ckpt)
-        if opt_state is not None:
-            try:
-                optimizer.load_state_dict(opt_state)
-                log_print("[checkpoint] restored optimizer state", quiet=args.quiet)
-            except Exception as exc:
-                log_print(f"[checkpoint] could not restore optimizer after adapt_mode reset; using fresh optimizer. reason={exc}", quiet=args.quiet)
+    n_trainable = sum(int(p.numel()) for p in model.parameters() if p.requires_grad)
+    n_total = sum(int(p.numel()) for p in model.parameters())
+    log_print(f"[model] params trainable={n_trainable} total={n_total}", quiet=args.quiet)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
+    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
     val_loader = None if val_ds is None else DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
     test_loader = None if test_ds is None else DataLoader(test_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
 
     run_cfg = vars(args).copy()
     run_cfg.update({
         "sensor_ids": sensor_ids,
-        "bucket_samples_per_scene": bucket_samples,
+        "sampling": {
+            "sampling_mode": args.sampling_mode,
+            "samples_per_scene": int(args.samples_per_scene),
+            "samples_per_epoch": int(args.samples_per_epoch),
+            "eval_stride": int(args.eval_stride),
+        },
         "model_config": model_config,
         "standardizer": {
             "enabled": standardizer is not None,
-            "source": "checkpoint" if ckpt is not None and std_mean is not None else ("computed_from_data" if std_mean is not None else "none"),
+            "source": "checkpoint" if checkpoint_has_standardizer else "computed_from_data",
         },
         "best_checkpoint": str(best_path),
     })
     json_dump(run_cfg, save_dir / "config.json")
 
-    for epoch in range(start_epoch, start_epoch + int(args.epochs)):
+    for epoch in range(1, int(args.epochs) + 1):
         train_ds.resample_epoch(args.seed + epoch)
         train_metrics = train_one_epoch(
             model=model,
@@ -904,14 +656,12 @@ def main() -> None:
         save_checkpoint(
             save_dir / "last.pt",
             model=model,
-            optimizer=optimizer,
             epoch=epoch,
             best_metric=best_metric,
             sensor_ids=sensor_ids,
             standardizer_mean=std_mean,
             standardizer_std=std_std,
             model_config=model_config,
-            include_optimizer=True,
             best_metric_name=args.best_metric,
         )
         if monitor < best_metric:
@@ -919,14 +669,12 @@ def main() -> None:
             save_checkpoint(
                 best_path,
                 model=model,
-                optimizer=None,
                 epoch=epoch,
                 best_metric=best_metric,
                 sensor_ids=sensor_ids,
                 standardizer_mean=std_mean,
                 standardizer_std=std_std,
                 model_config=model_config,
-                include_optimizer=False,
                 best_metric_name=args.best_metric,
             )
 

@@ -1246,23 +1246,20 @@ class PredictorScenarioCorpus:
 
 
 class PredictorWindowDataset(Dataset):
-    """Window-level dataset for state-adaptive Predictor training.
+    """Window dataset for lightweight Predictor training.
 
     The target time index ``t`` uses:
         x_hist = input_source[t-window_steps:t]
         y      = target_source[t]
 
-    Simulation scenes are explicitly bucketed by the input history window:
-      - clean: input window is fully before onset.
-      - cross_onset: input window crosses onset.
-      - post_onset: input window is fully after onset.
+    Training supports two pre-sampled modes:
+      - ``scene_balanced``: each scene contributes ``samples_per_scene`` windows;
+      - ``epoch_random``: each epoch contains ``samples_per_epoch`` windows, each sampled by ``seed + idx`` style random scene/time selection.
 
-    Observation scenes are bucketed as:
-      - stable: samples selected from stable intervals if provided.
-
-    For training-time sampling, bucket_samples_per_scene may also use the aggregate key "onset",
-    which samples from cross_onset + post_onset while preserving the returned fine-grained bucket label.
+    Evaluation/test mode ignores ``sampling_mode`` and enumerates clean windows with ``eval_stride``.
     """
+
+    _VALID_SAMPLING_MODES = {"scene_balanced", "epoch_random"}
 
     def __init__(
         self,
@@ -1271,7 +1268,9 @@ class PredictorWindowDataset(Dataset):
         *,
         window_steps: int = 36,
         train_mode: bool = True,
-        bucket_samples_per_scene: Optional[Dict[str, int]] = None,
+        sampling_mode: str = "scene_balanced",
+        samples_per_scene: int = 1,
+        samples_per_epoch: int = 100000,
         eval_stride: int = 1,
         input_source: str = "observed",
         target_source: str = "known_state",
@@ -1283,17 +1282,20 @@ class PredictorWindowDataset(Dataset):
         self.window_steps = int(window_steps)
         if self.window_steps <= 0:
             raise ValueError("window_steps must be positive")
+
         self.train_mode = bool(train_mode)
-        if bucket_samples_per_scene is None:
-            bucket_samples_per_scene = {"clean": 1, "onset": 1, "stable": 1}
-        self.bucket_samples_per_scene = {str(k): int(v) for k, v in bucket_samples_per_scene.items() if int(v) > 0}
-        bad = [k for k in self.bucket_samples_per_scene if k not in _PREDICTOR_SAMPLING_BUCKETS]
-        if bad:
-            raise ValueError(f"Unknown predictor buckets: {bad}; valid={sorted(_PREDICTOR_SAMPLING_BUCKETS)}")
-        if "onset" in self.bucket_samples_per_scene and ("cross_onset" in self.bucket_samples_per_scene or "post_onset" in self.bucket_samples_per_scene):
-            raise ValueError("Use either aggregate bucket 'onset' or fine-grained buckets 'cross_onset'/'post_onset', not both")
-        if self.train_mode and not self.bucket_samples_per_scene:
-            raise ValueError("At least one positive bucket_samples_per_scene entry is required in train_mode")
+        self.sampling_mode = str(sampling_mode).lower()
+        if self.sampling_mode not in self._VALID_SAMPLING_MODES:
+            raise ValueError(f"Unknown sampling_mode={self.sampling_mode}; valid={sorted(self._VALID_SAMPLING_MODES)}")
+
+        self.samples_per_scene = int(samples_per_scene)
+        self.samples_per_epoch = int(samples_per_epoch)
+        if self.train_mode:
+            if self.sampling_mode == "scene_balanced" and self.samples_per_scene <= 0:
+                raise ValueError("samples_per_scene must be > 0 when sampling_mode='scene_balanced'")
+            if self.sampling_mode == "epoch_random" and self.samples_per_epoch <= 0:
+                raise ValueError("samples_per_epoch must be > 0 when sampling_mode='epoch_random'")
+
         self.eval_stride = int(eval_stride)
         if self.eval_stride <= 0:
             raise ValueError("eval_stride must be >= 1")
@@ -1324,112 +1326,106 @@ class PredictorWindowDataset(Dataset):
             raise ValueError(f"Requested {key}, but it is not available for scene_uid={meta.get('scene_uid')}")
         return np.asarray(arr, dtype=np.float32)
 
-    def _empty_candidate_dict(self) -> Dict[str, np.ndarray]:
-        return {
-            "clean": np.asarray([], dtype=np.int64),
-            "cross_onset": np.asarray([], dtype=np.int64), "post_onset": np.asarray([], dtype=np.int64),
-            "stable": np.asarray([], dtype=np.int64),
-        }
+    def _valid_clean_candidate_times(self, meta: Dict[str, Any]) -> np.ndarray:
+        """Return target indices whose input window and target are clean.
 
-    def _candidate_times_by_bucket(self, meta: Dict[str, Any]) -> Dict[str, np.ndarray]:
+        The model uses x[t-window_steps:t] -> y[t].  Therefore the minimum target index is ``window_steps``.
+        For onset scenes, require ``t`` to be strictly before first_activation so the target itself is also clean.
+        Observation scenes optionally respect stable intervals.
+        """
         T = int(meta["observed"].shape[0])
-        min_t = self.window_steps
+        min_t = int(self.window_steps)
         if T <= min_t:
-            return self._empty_candidate_dict()
+            return np.asarray([], dtype=np.int64)
 
-        source = str(meta.get("source", "simulation"))
         all_t = np.arange(min_t, T, dtype=np.int64)
+        source = str(meta.get("source", "simulation"))
+
         if source == "observation":
-            out = self._empty_candidate_dict()
             stable_mask = meta.get("stable_mask")
             if stable_mask is None:
-                out["stable"] = all_t
-                return out
+                return all_t
             stable_mask = np.asarray(stable_mask, dtype=np.bool_)
             keep: List[int] = []
             for t in all_t.tolist():
                 # Require the whole input window and target time to lie in stable intervals.
-                if bool(np.all(stable_mask[t - self.window_steps: t + 1])):
+                if bool(np.all(stable_mask[int(t) - self.window_steps: int(t) + 1])):
                     keep.append(int(t))
-            out["stable"] = np.asarray(keep, dtype=np.int64)
-            return out
+            return np.asarray(keep, dtype=np.int64)
 
-        out = self._empty_candidate_dict()
-        tau = meta.get("first_activation")
-        if tau is None:
-            out["clean"] = all_t
-            return out
+        first_activation = meta.get("first_activation")
+        if first_activation is None:
+            return all_t
 
-        tau = int(tau)
-        L = int(self.window_steps)
-        # Input window is [t-L, ..., t-1], target is t.
-        # clean: input window is fully before onset. t == tau is clean-history.
-        # cross_onset: input window crosses onset.
-        # post_onset: input window is fully after onset.
-        out["clean"] = all_t[all_t <= tau].astype(np.int64, copy=False)
-        out["cross_onset"] = all_t[((all_t - L) < tau) & (tau < all_t)].astype(np.int64, copy=False)
-        out["post_onset"] = all_t[(all_t - L) >= tau].astype(np.int64, copy=False)
-        return out
+        tau = int(first_activation)
+        return all_t[all_t < tau].astype(np.int64, copy=False)
 
-    def _append_items(self, items_scene: List[int], items_t: List[int], items_bucket: List[int], scene_idx: int, bucket: str, times: Sequence[int]) -> None:
-        code = int(_PREDICTOR_BUCKET_TO_CODE[bucket])
+    def _append_clean_items(self, items_scene: List[int], items_t: List[int], scene_idx: int, times: Sequence[int]) -> None:
+        code = int(_PREDICTOR_BUCKET_TO_CODE["clean"])
         for t in times:
             items_scene.append(int(scene_idx))
             items_t.append(int(t))
-            items_bucket.append(code)
+
+    def _finalize_plan(self, items_scene: List[int], items_t: List[int]) -> None:
+        self.plan_scene_idx = np.asarray(items_scene, dtype=np.int32)
+        self.plan_t = np.asarray(items_t, dtype=np.int32)
+        self.plan_bucket = np.full((len(items_scene),), int(_PREDICTOR_BUCKET_TO_CODE["clean"]), dtype=np.int8)
 
     def resample_epoch(self, seed: Optional[int] = None) -> None:
         if not self.train_mode:
             return
-        rng = np.random.default_rng(self.seed if seed is None else int(seed))
+
+        base_seed = self.seed if seed is None else int(seed)
         items_scene: List[int] = []
         items_t: List[int] = []
-        items_bucket: List[int] = []
 
-        scene_ids = list(self.scene_indices)
-        rng.shuffle(scene_ids)
-        for scene_idx in scene_ids:
-            meta = self.corpus.get_scene_arrays(scene_idx)
-            cand_by_bucket = self._candidate_times_by_bucket(meta)
-            for bucket, n in self.bucket_samples_per_scene.items():
-                if bucket == "onset":
-                    pairs: List[Tuple[str, int]] = []
-                    for fine_bucket in ("cross_onset", "post_onset"):
-                        pairs.extend((fine_bucket, int(t)) for t in cand_by_bucket.get(fine_bucket, np.asarray([], dtype=np.int64)).tolist())
-                    if not pairs:
-                        continue
-                    replace = bool(len(pairs) < int(n))
-                    sel_idx = rng.choice(len(pairs), size=int(n), replace=replace)
-                    for j in np.sort(np.asarray(sel_idx, dtype=np.int64)).tolist():
-                        fine_bucket, tt = pairs[int(j)]
-                        self._append_items(items_scene, items_t, items_bucket, int(scene_idx), fine_bucket, [int(tt)])
-                    continue
+        valid_scenes: List[Tuple[int, np.ndarray]] = []
+        for scene_idx in self.scene_indices:
+            meta = self.corpus.get_scene_arrays(int(scene_idx))
+            cand = self._valid_clean_candidate_times(meta)
+            if cand.size > 0:
+                valid_scenes.append((int(scene_idx), cand))
+        if not valid_scenes:
+            raise RuntimeError("No clean predictor windows are available for the selected scenes")
 
-                cand = cand_by_bucket.get(bucket, np.asarray([], dtype=np.int64))
-                if cand.size <= 0:
-                    continue
-                replace = bool(cand.size < int(n))
-                sel = rng.choice(cand, size=int(n), replace=replace)
-                self._append_items(items_scene, items_t, items_bucket, int(scene_idx), bucket, np.sort(sel).tolist())
+        if self.sampling_mode == "epoch_random":
+            scene_only = [x[0] for x in valid_scenes]
+            cand_by_scene = {int(s): c for s, c in valid_scenes}
+            for idx in range(int(self.samples_per_epoch)):
+                rng = np.random.default_rng(int(base_seed) + int(idx))
+                scene_idx = int(rng.choice(scene_only))
+                cand = cand_by_scene[scene_idx]
+                t = int(rng.choice(cand))
+                items_scene.append(scene_idx)
+                items_t.append(t)
+        elif self.sampling_mode == "scene_balanced":
+            rng = np.random.default_rng(base_seed)
+            scene_order = [x[0] for x in valid_scenes]
+            rng.shuffle(scene_order)
+            cand_by_scene = {int(s): c for s, c in valid_scenes}
+            for scene_idx in scene_order:
+                cand = cand_by_scene[int(scene_idx)]
+                replace = bool(cand.size < int(self.samples_per_scene))
+                sel = rng.choice(cand, size=int(self.samples_per_scene), replace=replace)
+                for t in np.sort(sel).tolist():
+                    items_scene.append(int(scene_idx))
+                    items_t.append(int(t))
+        else:
+            raise ValueError(f"Unknown sampling_mode={self.sampling_mode}")
 
-        self.plan_scene_idx = np.asarray(items_scene, dtype=np.int32)
-        self.plan_t = np.asarray(items_t, dtype=np.int32)
-        self.plan_bucket = np.asarray(items_bucket, dtype=np.int8)
+        self._finalize_plan(items_scene, items_t)
 
     def _build_eval_plan(self) -> None:
         items_scene: List[int] = []
         items_t: List[int] = []
-        items_bucket: List[int] = []
         for scene_idx in self.scene_indices:
-            meta = self.corpus.get_scene_arrays(scene_idx)
-            cand_by_bucket = self._candidate_times_by_bucket(meta)
-            for bucket in ("clean", "cross_onset", "post_onset", "stable"):
-                cand = cand_by_bucket.get(bucket, np.asarray([], dtype=np.int64))
-                sel = cand[:: self.eval_stride]
-                self._append_items(items_scene, items_t, items_bucket, int(scene_idx), bucket, sel.tolist())
-        self.plan_scene_idx = np.asarray(items_scene, dtype=np.int32)
-        self.plan_t = np.asarray(items_t, dtype=np.int32)
-        self.plan_bucket = np.asarray(items_bucket, dtype=np.int8)
+            meta = self.corpus.get_scene_arrays(int(scene_idx))
+            cand = self._valid_clean_candidate_times(meta)
+            sel = cand[:: self.eval_stride]
+            for t in sel.tolist():
+                items_scene.append(int(scene_idx))
+                items_t.append(int(t))
+        self._finalize_plan(items_scene, items_t)
 
     def __len__(self) -> int:
         return int(self.plan_scene_idx.shape[0])
@@ -1454,37 +1450,17 @@ class PredictorWindowDataset(Dataset):
 
         first_activation = meta.get("first_activation")
         first_activation_t = "" if first_activation is None else str(meta["timestamps"][int(first_activation)])
-        after_onset_ratio = 0.0
-        if first_activation is not None and bucket in {"cross_onset", "post_onset"}:
-            tau = int(first_activation)
-            # Count samples in the input window [t-window_steps, ..., t-1] that are after onset.
-            after_steps = max(0, int(t) - max(int(t) - int(self.window_steps), tau))
-            after_onset_ratio = float(after_steps) / float(self.window_steps)
+        if first_activation is not None and int(t) >= int(first_activation):
+            raise ValueError(f"Selected non-clean predictor sample for scene_idx={scene_idx}, t={t}, first_activation={first_activation}")
 
         sample = {
-            "scenario_id": str(meta["scenario_id"]),
-            "known_state_scenario_id": str(meta["known_state_scenario_id"]),
-            "observed_scenario_id": str(meta["observed_scenario_id"]),
             "scene_uid": str(meta["scene_uid"]),
-            "source": str(meta["source"]),
-            "split": str(meta["split"]),
-            "state_id": str(meta.get("state_id", "")),
             "bucket": bucket,
-            "sample_type": bucket,
-            "t": str(meta["timestamps"][t]),
             "t_idx": torch.tensor(t, dtype=torch.long),
-            "first_activation_t": first_activation_t,
-            "first_activation_idx": torch.tensor(-1 if first_activation is None else int(first_activation), dtype=torch.long),
-            "onset_pipe_id": "" if meta.get("onset_pipe_id") is None else str(meta.get("onset_pipe_id")),
-            "known_pipe_ids": list(meta.get("known_pipe_ids", [])),
             "x_hist": torch.from_numpy(np.ascontiguousarray(x_hist.astype(np.float32, copy=False))),
             "y": torch.from_numpy(np.ascontiguousarray(y.astype(np.float32, copy=False))),
             "time_hist": torch.from_numpy(np.ascontiguousarray(time_hist.astype(np.float32, copy=False))),
             "time_target": torch.from_numpy(np.ascontiguousarray(time_target.astype(np.float32, copy=False))),
-            "window_steps": int(self.window_steps),
-            "input_source": self.input_source,
-            "target_source": self.target_source,
-            "after_onset_ratio": torch.tensor(after_onset_ratio, dtype=torch.float32),
         }
 
         # Optional diagnostics for analysis. They are present only when available.

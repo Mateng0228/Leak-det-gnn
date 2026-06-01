@@ -300,7 +300,7 @@ def precompute_predictor_for_corpus(
                     topology_bias=runtime.get("topology_bias", None),
                 )
             elif bool(runtime.get("is_lightweight", False)):
-                y_hat = predictor(x_hist, time_hist, time_target, return_dict=False)
+                y_hat = predictor(x_hist, time_hist, return_dict=False)
             else:
                 y_hat = predictor(x_hist, time_hist)
             if isinstance(y_hat, dict):
