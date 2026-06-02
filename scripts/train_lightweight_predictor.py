@@ -137,7 +137,7 @@ def _infer_sensor_ids_from_predictor_rows(rows: Sequence[Dict[str, Any]]) -> Lis
     h5_path = _h5_full_path(row)
     group_idx = int(row["h5_group_index"])
     with h5py.File(str(h5_path), "r") as h5:
-        for prefix in ("known_state_sensors_gt", "known_state_sensors", "observed_sensors_gt", "observed_sensors"):
+        for prefix in ("observed_sensors_gt", "observed_sensors"):
             ent = _load_flat_timeseries_from_h5(h5, prefix, group_idx)
             if ent is not None and ent.get("columns"):
                 return [str(c) for c in ent["columns"]]
@@ -437,17 +437,17 @@ def build_argparser() -> argparse.ArgumentParser:
     # Data.
     p.add_argument("--data_path", type=str, required=True, help="Predictor dataset directory containing manifest.jsonl and HDF5 shards.")
     p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--input_source", type=str, default="observed", choices=["observed", "observed_gt", "known_state", "known_state_gt"])
-    p.add_argument("--target_source", type=str, default="known_state_gt", choices=["observed", "observed_gt", "known_state", "known_state_gt"])
+    p.add_argument("--input_source", type=str, default="observed", choices=["observed", "observed_gt"])
+    p.add_argument("--target_source", type=str, default="observed_gt", choices=["observed", "observed_gt"])
 
     # Dataset/window.
     p.add_argument("--window_steps", type=int, default=36)
     p.add_argument("--train_scene_count", type=int, required=True)
     p.add_argument("--val_scene_count", type=int, required=True)
     p.add_argument("--test_scene_count", type=int, required=True)
-    p.add_argument("--sampling_mode", type=str, default="epoch_random", choices=["scene_balanced", "epoch_random"])
-    p.add_argument("--samples_per_scene", type=int, default=32, help="Used when --sampling_mode=scene_balanced.")
+    p.add_argument("--sampling_mode", type=str, default="epoch_random", choices=["epoch_random", "scene_balanced"])
     p.add_argument("--samples_per_epoch", type=int, default=100000, help="Used when --sampling_mode=epoch_random.")
+    p.add_argument("--samples_per_scene", type=int, default=32, help="Used when --sampling_mode=scene_balanced.")
     p.add_argument("--eval_stride", type=int, default=4)
 
     # Model.
@@ -530,12 +530,12 @@ def main() -> None:
             data_path,
             sensor_ids,
             manifest_name=manifest_name,
-            source="known_state_gt",
-            fallback_source="known_state",
+            source="observed_gt",
+            fallback_source="observed",
         )
         if stats_sensor_ids != sensor_ids:
             raise ValueError("Internal sensor id mismatch while computing standardizer")
-        log_print(f"[standardizer] computed from {data_path} using known_state_gt fallback known_state", quiet=args.quiet)
+        log_print(f"[standardizer] computed from {data_path} using observed_gt fallback observed", quiet=args.quiet)
     standardizer = SensorStandardizer(mean=std_mean, std=std_std)
 
     corpus = PredictorScenarioCorpus.from_manifest(data_path, manifest_name=manifest_name, sensor_ids=sensor_ids, standardizer=standardizer)

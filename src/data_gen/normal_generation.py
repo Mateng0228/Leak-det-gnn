@@ -1,21 +1,13 @@
 """
-predictor_generation.py
+normal_generation.py
 
-Generate paired pressure-curve scenarios for the state-adaptive Predictor.
-For each generated group, this script creates two matched hydraulic simulations:
-
-1) known_state scenario:
-   - current known leak state S is active for the whole scenario.
-   - output pressure is P_S, used as the predictor target curve.
-
-2) observed scenario:
-   - the same known state S is active for the whole scenario.
-   - an optional extra abrupt onset leak B starts at onset_datetime.
-   - output pressure is P_{S + B_onset}, used as the predictor input curve.
+Generate clean Predictor pretraining/adaptation scenarios under a known hydraulic state S.
+S may be empty (ordinary normal pretraining) or contain already-known background leaks. 
 """
 
 from __future__ import annotations
 import argparse
+import copy
 import json
 import math
 import os
@@ -27,10 +19,8 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import h5py
-import networkx as nx
 import numpy as np
 import pandas as pd
-import wntr
 
 from config_io import SimConfig
 from leak_simulator import LeakSimExecutor, LeakScenario, LeakRecord
@@ -60,40 +50,11 @@ def sanitize_id(s: str) -> str:
     return s.strip("_")
 
 
-def load_all_pipe_ids(inp_path: str) -> List[str]:
-    wn = wntr.network.WaterNetworkModel(inp_path)
-    return list(wn.pipe_name_list)
-
-
 def random_scenario_start(anchor: pd.Timestamp, jitter_days: int, step_min: int, rng: np.random.Generator) -> pd.Timestamp:
     d = int(rng.integers(0, max(1, jitter_days + 1)))
     steps_per_day = int(24 * 60 // step_min)
     k = int(rng.integers(0, max(1, steps_per_day)))
     return pd.Timestamp(anchor) + pd.Timedelta(days=d, minutes=k * step_min)
-
-
-def parse_tiers(tiers_str: List[str]) -> List[Tuple[float, float]]:
-    tiers: List[Tuple[float, float]] = []
-    for t in tiers_str:
-        lo, hi = str(t).split(",")
-        lo_f, hi_f = float(lo), float(hi)
-        if hi_f <= lo_f:
-            raise ValueError(f"Invalid tier {t}: hi must be larger than lo")
-        tiers.append((lo_f, hi_f))
-    return tiers
-
-
-def build_balanced_tier_sequence(num_groups: int, num_tiers: int, rng: np.random.Generator) -> List[int]:
-    if num_tiers <= 0:
-        raise ValueError("num_tiers must be positive")
-    seq = [i % num_tiers for i in range(int(num_groups))]
-    rng.shuffle(seq)
-    return seq
-
-
-def sample_diameter_from_tier(tiers: Sequence[Tuple[float, float]], tier_idx: int, rng: np.random.Generator) -> float:
-    lo, hi = tiers[int(tier_idx)]
-    return float(rng.uniform(lo, hi))
 
 
 def ensure_removed(path: Path) -> None:
@@ -163,20 +124,31 @@ def diameter_to_area_m2(diameter_m: float) -> float:
 
 # -------------------------- known-state handling --------------------------
 
-def load_known_state(path: Optional[str]) -> Dict[str, Any]:
-    if path is None or str(path).strip() == "":
+def load_known_state(known_state: Optional[Any]) -> Dict[str, Any]:
+    """Load a known-state object from None/empty, a JSON path, or a dict. """
+    if known_state is None:
         return {"state_id": "empty", "known_leaks": []}
-    p = Path(path)
-    if not p.exists():
-        raise FileNotFoundError(f"known_state_json not found: {p}")
-    with open(p, "r", encoding="utf-8") as f:
-        obj = json.load(f)
+    if isinstance(known_state, str) and known_state.strip() == "":
+        return {"state_id": "empty", "known_leaks": []}
+
+    if isinstance(known_state, dict):
+        obj = copy.deepcopy(known_state)
+        default_state_id = "known_state"
+    elif isinstance(known_state, (str, Path)):
+        p = Path(known_state)
+        if not p.exists():
+            raise FileNotFoundError(f"known_state JSON not found: {p}")
+        with p.open("r", encoding="utf-8") as f:
+            obj = json.load(f)
+        default_state_id = sanitize_id(p.stem) or "known_state"
+    else:
+        raise TypeError(f"known_state must be None, a JSON path, or a dict; got {type(known_state)}")
+
     if "known_leaks" not in obj:
         obj["known_leaks"] = []
     if obj.get("state_id") is None:
-        obj["state_id"] = sanitize_id(p.stem) or "known_state"
+        obj["state_id"] = default_state_id
     return obj
-
 
 def normalize_known_leaks(state: Dict[str, Any], *, require_resolved: bool) -> List[Dict[str, Any]]:
     leaks_in = list(state.get("known_leaks", []) or [])
@@ -199,7 +171,7 @@ def normalize_known_leaks(state: Dict[str, Any], *, require_resolved: bool) -> L
 
         if require_resolved and item.get("leak_diameter_m") is None:
             raise ValueError(
-                "Non-empty known state must be resolved before predictor_generation.py. "
+                "Non-empty known state must be resolved before normal_generation.py. "
                 f"Known leak pipe_id={pipe_id} has neither leak_diameter_m nor leak_area_m2. "
                 "Run leak_state_resolver.py first, or provide leak_diameter_m/leak_area_m2 in S.json."
             )
@@ -215,104 +187,8 @@ def known_pipe_set(known_leaks: Sequence[Dict[str, Any]]) -> set[str]:
     return {str(x["pipe_id"]) for x in known_leaks}
 
 
-# -------------------------- onset pipe sampling --------------------------
-
-def _build_pipe_line_graph(inp_path: str, pipe_ids: Optional[Sequence[str]] = None) -> nx.Graph:
-    wn = wntr.network.WaterNetworkModel(inp_path)
-    allowed = set(pipe_ids) if pipe_ids is not None else set(wn.pipe_name_list)
-    G = nx.Graph()
-    node_to_pipes: Dict[str, List[str]] = {}
-    for name, pipe in wn.pipes():
-        if name not in allowed:
-            continue
-        G.add_node(str(name))
-        # WNTR pipes expose start_node_name / end_node_name in recent versions.
-        u = getattr(pipe, "start_node_name", None)
-        v = getattr(pipe, "end_node_name", None)
-        if u is None:
-            try:
-                u = pipe.start_node.name
-            except Exception:
-                u = None
-        if v is None:
-            try:
-                v = pipe.end_node.name
-            except Exception:
-                v = None
-        for n in (u, v):
-            if n is not None:
-                node_to_pipes.setdefault(str(n), []).append(str(name))
-    for pipes in node_to_pipes.values():
-        for i in range(len(pipes)):
-            for j in range(i + 1, len(pipes)):
-                G.add_edge(pipes[i], pipes[j])
-    return G
-
-
-def topology_uniform_sample(
-    inp_path: str,
-    candidates: Sequence[str],
-    n: int,
-    *,
-    mode: str,
-    rng: np.random.Generator,
-) -> List[str]:
-    n = int(n)
-    cand = list(dict.fromkeys([str(x) for x in candidates]))
-    if n <= 0 or not cand:
-        return []
-    mode = str(mode).lower().strip()
-    if mode not in {"random", "farthest_line_graph"}:
-        raise ValueError(f"Unknown onset_pipe_sample_mode={mode}")
-    if n >= len(cand):
-        return cand
-    
-    if mode == "random":
-        idx = rng.choice(len(cand), size=n, replace=False)
-        return [cand[int(i)] for i in idx]
-    if mode != "farthest_line_graph":
-        raise ValueError(f"Unknown onset_pipe_sample_mode={mode}")
-
-    G = _build_pipe_line_graph(inp_path)
-    remaining = set(cand)
-    selected: List[str] = []
-    # Start from a random candidate to avoid deterministic corner bias.
-    first = cand[int(rng.integers(0, len(cand)))]
-    selected.append(first)
-    remaining.remove(first)
-
-    # min distance to selected set; disconnected candidates keep inf and are preferred.
-    min_dist: Dict[str, float] = {p: math.inf for p in remaining}
-    while len(selected) < n and remaining:
-        last = selected[-1]
-        if last in G:
-            lengths = nx.single_source_shortest_path_length(G, last)
-            for p in list(remaining):
-                d = lengths.get(p, math.inf)
-                if d < min_dist[p]:
-                    min_dist[p] = float(d)
-        best_val = max(min_dist[p] for p in remaining)
-        best = [p for p in remaining if min_dist[p] == best_val]
-        chosen = best[int(rng.integers(0, len(best)))]
-        selected.append(chosen)
-        remaining.remove(chosen)
-        min_dist.pop(chosen, None)
-    return selected
-
-
-def repeat_and_shuffle(items: Sequence[str], n: int, rng: np.random.Generator) -> List[str]:
-    items = list(items)
-    if n <= 0:
-        return []
-    if not items:
-        raise ValueError("Cannot repeat_and_shuffle empty items")
-    reps = int(math.ceil(float(n) / float(len(items))))
-    seq = (items * reps)[: int(n)]
-    rng.shuffle(seq)
-    return seq
-
-
 # -------------------------- scenario builders --------------------------
+
 
 def _make_known_leak_records(
     known_leaks: Sequence[Dict[str, Any]],
@@ -367,49 +243,6 @@ def build_known_state_scenario(
         leak_records=records,
     )
 
-
-def build_observed_scenario(
-    *,
-    scenario_id: str,
-    scenario_start: pd.Timestamp,
-    pre: pd.Timedelta,
-    post: pd.Timedelta,
-    known_leaks: Sequence[Dict[str, Any]],
-    onset_pipe_id: Optional[str],
-    onset_leak_diameter_m: Optional[float],
-    step_min: int,
-) -> LeakScenario:
-    scenario_start = pd.Timestamp(scenario_start)
-    pre = pd.Timedelta(pre)
-    post = pd.Timedelta(post)
-    duration = pre + post
-    scenario_end = scenario_start + duration
-    leak_end = scenario_end + pd.Timedelta(minutes=int(step_min))
-    records = _make_known_leak_records(known_leaks, scenario_start=scenario_start, scenario_end=scenario_end, leak_end=leak_end)
-
-    if onset_pipe_id is not None:
-        if onset_leak_diameter_m is None:
-            raise ValueError("onset_leak_diameter_m is required when onset_pipe_id is not None")
-        onset_start = scenario_start + pre
-        records.append(
-            LeakRecord(
-                leak_id="onset_01",
-                pipe_id=str(onset_pipe_id),
-                leak_type="abrupt",
-                start_datetime=onset_start,
-                peak_datetime=None,
-                end_datetime=leak_end,
-                leak_diameter_m=float(onset_leak_diameter_m),
-                discharge_coeff=None,
-            )
-        )
-
-    return LeakScenario(
-        scenario_id=scenario_id,
-        start_datetime=scenario_start,
-        duration_seconds=int(round(duration.total_seconds())),
-        leak_records=records,
-    )
 
 
 # -------------------------- worker execution --------------------------
@@ -491,13 +324,12 @@ def run_one_group(task: Dict[str, Any]) -> Dict[str, Any]:
                 raise
 
     ok_group = None
-    if not failed_entries and {"known_state", "observed"}.issubset(set(produced.keys())):
+    if not failed_entries and "observed" in produced:
         ok_group = {
             "group_id": int(task["group_id"]),
             "group_uid": str(task["group_uid"]),
             "group_seed": int(task["group_seed"]),
             "group_meta": dict(task["group_meta"]),
-            "known_state": produced["known_state"],
             "observed": produced["observed"],
         }
 
@@ -645,18 +477,16 @@ def append_timeseries_to_h5(h5: h5py.File, prefix: str, entry: Optional[Dict[str
 def cleanup_group_raw_paths(ok_group: Optional[Dict[str, Any]]) -> None:
     if not ok_group:
         return
-    for side in ("known_state", "observed"):
-        info = ok_group.get(side)
-        if not info:
-            continue
-        p = info.get("scenario_dir")
-        if p:
-            ensure_removed(Path(p))
+    info = ok_group.get("observed")
+    if not info:
+        return
+    p = info.get("scenario_dir")
+    if p:
+        ensure_removed(Path(p))
 
 
 def build_group_manifest_entry(*, ok_group: Dict[str, Any], shard_relpath: str, h5_group_index: int) -> Dict[str, Any]:
     meta = dict(ok_group["group_meta"])
-    known_state = dict(ok_group["known_state"])
     observed = dict(ok_group["observed"])
     return {
         "group_uid": str(meta["group_uid"]),
@@ -665,14 +495,11 @@ def build_group_manifest_entry(*, ok_group: Dict[str, Any], shard_relpath: str, 
         "group_seed": int(meta["group_seed"]),
         "state_id": str(meta.get("state_id", "")),
         "state_mode": str(meta.get("state_mode", "")),
-        "disable_onset": bool(meta.get("disable_onset", False)),
+        "known_leaks": list(meta.get("known_leaks", [])),
         "known_pipe_ids": list(meta.get("known_pipe_ids", [])),
-        "onset_pipe_id": None if meta.get("onset_pipe_id") is None else str(meta.get("onset_pipe_id")),
-        "onset_leak_diameter_m": None if meta.get("onset_leak_diameter_m") is None else float(meta.get("onset_leak_diameter_m")),
-        "pre": str(meta.get("pre", "")),
-        "post": str(meta.get("post", "")),
         "duration": str(meta.get("duration", "")),
-        "known_state_scenario_id": str(known_state["scenario_id"]),
+        "scenario_start": str(meta.get("scenario_start", "")),
+        "timestep_min": int(meta.get("timestep_min", 0)),
         "observed_scenario_id": str(observed["scenario_id"]),
         "h5_path": shard_relpath,
         "h5_group_index": int(h5_group_index),
@@ -684,30 +511,22 @@ def pack_group_to_hdf5(*, out_root: Path, group_write_index: int, groups_per_sha
     shard_relpath = f"shard_{shard_idx:05d}.h5"
     shard_path = out_root / shard_relpath
 
-    known_state = ok_group["known_state"]
     observed = ok_group["observed"]
     group_uid = str(ok_group["group_meta"]["group_uid"])
     group_meta_json = json.dumps(ok_group["group_meta"], ensure_ascii=False)
 
-    known_sensors = read_timeseries_entry(known_state["sensors_csv"], known_state.get("meta_json"))
-    known_sensors_gt = read_timeseries_entry(known_state["sensors_gt_csv"], None)
-    known_leak_flow = read_timeseries_entry(known_state.get("leak_flow_m3h_csv"), None)
     obs_sensors = read_timeseries_entry(observed["sensors_csv"], observed.get("meta_json"))
     obs_sensors_gt = read_timeseries_entry(observed["sensors_gt_csv"], None)
     obs_leak_flow = read_timeseries_entry(observed.get("leak_flow_m3h_csv"), None)
 
     with h5py.File(str(shard_path), mode="a") as h5:
-        h5.attrs.setdefault("format", "predictor_flat_group_hdf5_v1")
+        h5.attrs.setdefault("format", "normal_flat_group_hdf5_v1")
         local_idx = int(h5["group_uid"].shape[0]) if "group_uid" in h5 else 0
 
         _append_str(h5, "group_uid", group_uid)
         _append_str(h5, "group_meta_json", group_meta_json)
-        _append_str(h5, "known_state_scenario_id", str(known_state["scenario_id"]))
         _append_str(h5, "observed_scenario_id", str(observed["scenario_id"]))
 
-        append_timeseries_to_h5(h5, "known_state_sensors", known_sensors)
-        append_timeseries_to_h5(h5, "known_state_sensors_gt", known_sensors_gt)
-        append_timeseries_to_h5(h5, "known_state_leak_flow_m3h", known_leak_flow)
         append_timeseries_to_h5(h5, "observed_sensors", obs_sensors)
         append_timeseries_to_h5(h5, "observed_sensors_gt", obs_sensors_gt)
         append_timeseries_to_h5(h5, "observed_leak_flow_m3h", obs_leak_flow)
@@ -716,22 +535,13 @@ def pack_group_to_hdf5(*, out_root: Path, group_write_index: int, groups_per_sha
 
 
 def write_raw_predictor_view(*, out_root: Path, ok_group: Dict[str, Any]) -> None:
-    """Create a readable raw view with predictor-specific filenames.
-
-    This is only used when --keep_raw_dirs is set. The original LeakSimExecutor raw
-    directories are kept under _raw_tmp; this function adds a compact meta.json at
-    the output root raw_view directory for easier inspection.
-    """
+    """Create a readable raw view with predictor-specific filenames."""
     view_root = out_root / "raw_predictor_view"
     group_dir = view_root / str(ok_group["group_uid"])
     group_dir.mkdir(parents=True, exist_ok=True)
     meta = dict(ok_group["group_meta"])
-    meta["known_state_raw_dir"] = ok_group["known_state"].get("scenario_dir")
     meta["observed_raw_dir"] = ok_group["observed"].get("scenario_dir")
     meta["files"] = {
-        "known_state_pressure_csv": ok_group["known_state"].get("sensors_csv"),
-        "known_state_pressure_gt_csv": ok_group["known_state"].get("sensors_gt_csv"),
-        "known_state_leak_flow_m3h_csv": ok_group["known_state"].get("leak_flow_m3h_csv"),
         "observed_pressure_csv": ok_group["observed"].get("sensors_csv"),
         "observed_pressure_gt_csv": ok_group["observed"].get("sensors_gt_csv"),
         "observed_leak_flow_m3h_csv": ok_group["observed"].get("leak_flow_m3h_csv"),
@@ -743,27 +553,17 @@ def write_raw_predictor_view(*, out_root: Path, ok_group: Dict[str, Any]) -> Non
 # -------------------------- main --------------------------
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description=("Generate paired known_state/observed pressure curves for state-adaptive Predictor training."))
+    ap = argparse.ArgumentParser(description="Generate clean observed/observed_gt curves under a known state S for Predictor training.")
     ap.add_argument("--config", type=str, required=True, help="simulation config YAML")
     ap.add_argument("--output_root", type=str, required=True, help="output dir, overrides cfg.paths.output_dir")
-    ap.add_argument("--known_state_json", type=str, default=None, help="resolved known state S JSON. Empty or omitted means S=empty")
+    ap.add_argument("--known_state", type=str, default="", help="known-state JSON path. Empty or omitted means S=empty")
     ap.add_argument("--seed", type=int, default=42, help="base seed")
 
-    # group count and onset behavior
-    ap.add_argument("--n_scenarios", type=int, default=200, help="number of predictor scenario groups to generate")
-    ap.add_argument("--disable_onset", action="store_true", default=False, help="do not add B; observed curve equals known-state scenario semantics")
-    ap.add_argument("--onset_pipe_coverage_ratio", type=float, default=0.2, help="fraction of candidate pipes used as onset-B pool")
-    ap.add_argument("--onset_pipe_sample_mode", type=str, default="farthest_line_graph", choices=["random", "farthest_line_graph"], help="how to select onset-B pool")
-    ap.add_argument("--max_onset_pipes", type=int, default=None, help="optional cap for onset-B pool size")
+    # group count
+    ap.add_argument("--n_scenarios", type=int, default=200, help="number of normal scenario groups to generate")
 
     # time configuration
-    ap.add_argument("--pre_list", type=str, nargs="+", default=["1d","7d"], help="candidate pre-onset durations")
-    ap.add_argument("--post_list", type=str, nargs="+", default=["3h"], help="candidate post-onset durations")
-
-    # onset B diameter tiers; only used when onset is enabled
-    ap.add_argument("--tiers", type=str, nargs="+", default=["0.008,0.012", "0.012,0.017", "0.017,0.023"], help="onset B diameter tiers in meters, format 'lo,hi'")
-    ap.add_argument("--tier_mode", type=str, default="balanced", choices=["balanced", "random", "fixed"], help="how to choose onset-B diameter tier across groups")
-    ap.add_argument("--fixed_tier_idx", type=int, default=0, help="used only when --tier_mode=fixed")
+    ap.add_argument("--duration_list", type=str, nargs="+", default=["1d"], help="candidate scenario durations, e.g. 1d 7d 14d")
 
     # simulation time anchor / warmup
     ap.add_argument("--fixed_start_datetime", type=str, default=None, help="optional fixed scenario start")
@@ -805,55 +605,16 @@ def main() -> None:
     raw_root = out_root / "_raw_tmp"
     raw_root.mkdir(parents=True, exist_ok=True)
 
-    state_obj = load_known_state(args.known_state_json)
+    state_obj = load_known_state(args.known_state)
     state_id = sanitize_id(str(state_obj.get("state_id", "empty"))) or "empty"
     is_empty_state = len(state_obj.get("known_leaks", []) or []) == 0
     known_leaks = normalize_known_leaks(state_obj, require_resolved=not is_empty_state)
     known_pipes = sorted(list(known_pipe_set(known_leaks)))
     state_mode = "normal_pretrain" if is_empty_state else "known_state_adaptation"
 
-    pipe_ids_all = load_all_pipe_ids(cfg.paths.inp_path)
-    candidate_onset = [p for p in pipe_ids_all if p not in set(known_pipes)]
-
-    onset_pool: List[str] = []
-    b_list: List[Optional[str]] = [None] * int(args.n_scenarios)
-    tier_seq: List[Optional[int]] = [None] * int(args.n_scenarios)
-    onset_diameters: List[Optional[float]] = [None] * int(args.n_scenarios)
-
-    if not bool(args.disable_onset):
-        if not candidate_onset:
-            raise RuntimeError("No candidate onset pipes after excluding known pipes in S.")
-        ratio = min(max(float(args.onset_pipe_coverage_ratio), 0.0), 1.0)
-        if ratio <= 0.0:
-            raise ValueError("--onset_pipe_coverage_ratio must be > 0 when onset is enabled. Use --disable_onset for pure known-state data.")
-        y = max(1, int(round(ratio * len(candidate_onset))))
-        y = min(y, int(args.n_scenarios), len(candidate_onset))
-        if args.max_onset_pipes is not None:
-            y = min(y, max(1, int(args.max_onset_pipes)))
-        onset_pool = topology_uniform_sample(
-            cfg.paths.inp_path,
-            candidate_onset,
-            y,
-            mode=str(args.onset_pipe_sample_mode),
-            rng=rng,
-        )
-        b_list = repeat_and_shuffle(onset_pool, int(args.n_scenarios), rng)
-
-        tiers = parse_tiers(args.tiers)
-        if args.tier_mode == "balanced":
-            tier_seq = build_balanced_tier_sequence(int(args.n_scenarios), len(tiers), rng)
-        elif args.tier_mode == "random":
-            tier_seq = [int(rng.integers(0, len(tiers))) for _ in range(int(args.n_scenarios))]
-        else:
-            if not (0 <= int(args.fixed_tier_idx) < len(tiers)):
-                raise ValueError(f"fixed_tier_idx must be in [0, {len(tiers)-1}]")
-            tier_seq = [int(args.fixed_tier_idx)] * int(args.n_scenarios)
-        onset_diameters = [sample_diameter_from_tier(tiers, int(tier_seq[i]), rng) for i in range(int(args.n_scenarios))]
-
-    pre_list = [parse_duration(x) for x in args.pre_list]
-    post_list = [parse_duration(x) for x in args.post_list]
-    if not pre_list or not post_list:
-        raise ValueError("pre_list and post_list must be non-empty")
+    duration_list = [parse_duration(x) for x in args.duration_list]
+    if not duration_list:
+        raise ValueError("duration_list must be non-empty")
 
     anchor = pd.Timestamp(cfg.simulation.start_datetime)
     fixed_start = pd.Timestamp(args.fixed_start_datetime) if args.fixed_start_datetime is not None else None
@@ -878,9 +639,7 @@ def main() -> None:
     print(f"[INFO] state_mode = {state_mode}")
     print(f"[INFO] known leaks = {len(known_leaks)} | known pipes = {known_pipes}")
     print(f"[INFO] n_scenarios = {int(args.n_scenarios)}")
-    print(f"[INFO] disable_onset = {bool(args.disable_onset)}")
-    if not bool(args.disable_onset):
-        print(f"[INFO] onset pool = {len(onset_pool)} / {len(candidate_onset)} candidates | mode={args.onset_pipe_sample_mode}")
+    print(f"[INFO] duration_list = {[str(x) for x in duration_list]}")
     print(f"[INFO] output_root = {out_root}")
     print(f"[INFO] manifest = {manifest_path}")
     print(f"[INFO] num_workers = {max(1, int(args.num_workers))}")
@@ -891,83 +650,49 @@ def main() -> None:
     for i in range(1, int(args.n_scenarios) + 1):
         group_id = i
         group_seed = int(args.seed) * 1_000_000 + group_id
-        pre = rng.choice(pre_list)
-        post = rng.choice(post_list)
-        duration = pre + post
+        duration = rng.choice(duration_list)
         if fixed_start is not None:
             start = fixed_start
         else:
             start = random_scenario_start(anchor, int(args.jitter_days), step_min, rng)
 
-        onset_pipe_id = b_list[i - 1]
-        onset_d = onset_diameters[i - 1]
-        tier_idx = tier_seq[i - 1]
-
         sid += 1
-        sid_known = sid
-        sid += 1
-        sid_obs = sid
         base_tag = f"g{group_id:06d}_{state_id}"
-        known_id = sanitize_id(f"{sid_known:06d}_{base_tag}_known_state")
-        obs_suffix = "observed_clean" if bool(args.disable_onset) else f"observed_{onset_pipe_id}"
-        observed_id = sanitize_id(f"{sid_obs:06d}_{base_tag}_{obs_suffix}")
+        observed_id = sanitize_id(f"{sid:06d}_{base_tag}_observed")
 
-        scen_known = build_known_state_scenario(
-            scenario_id=known_id,
+        scen_obs = build_known_state_scenario(
+            scenario_id=observed_id,
             scenario_start=start,
             duration=duration,
             known_leaks=known_leaks,
             step_min=step_min,
         )
-        scen_obs = build_observed_scenario(
-            scenario_id=observed_id,
-            scenario_start=start,
-            pre=pre,
-            post=post,
-            known_leaks=known_leaks,
-            onset_pipe_id=None if bool(args.disable_onset) else str(onset_pipe_id),
-            onset_leak_diameter_m=None if bool(args.disable_onset) else float(onset_d),
-            step_min=step_min,
-        )
 
-        group_uid = sanitize_id(f"predictor_group_{group_id:06d}_{state_id}")
+        group_uid = sanitize_id(f"normal_group_{group_id:06d}_{state_id}")
         common_meta: Dict[str, Any] = {
             "group_uid": group_uid,
             "group_id": group_id,
             "group_seed": group_seed,
             "state_id": state_id,
             "state_mode": state_mode,
-            "known_state_json": None if args.known_state_json is None else str(args.known_state_json),
+            "known_state": None if str(args.known_state).strip() == "" else str(args.known_state),
             "known_leaks": known_leaks,
             "known_pipe_ids": known_pipes,
-            "disable_onset": bool(args.disable_onset),
-            "onset_pipe_id": None if bool(args.disable_onset) else str(onset_pipe_id),
-            "onset_leak_diameter_m": None if bool(args.disable_onset) else float(onset_d),
-            "onset_leak_area_m2": None if bool(args.disable_onset) else diameter_to_area_m2(float(onset_d)),
-            "onset_tier": None if tier_idx is None else int(tier_idx),
-            "onset_pipe_coverage_ratio": float(args.onset_pipe_coverage_ratio),
-            "onset_pipe_sample_mode": str(args.onset_pipe_sample_mode),
-            "onset_pipe_pool_size": int(len(onset_pool)),
-            "candidate_onset_pipe_count": int(len(candidate_onset)),
-            "pre": str(pre),
-            "post": str(post),
             "duration": str(duration),
             "scenario_start": str(pd.Timestamp(start)),
-            "onset_datetime": None if bool(args.disable_onset) else str(pd.Timestamp(start) + pd.Timedelta(pre)),
             "timestep_min": int(step_min),
             "default_discharge_coeff": float(args.default_discharge_coeff),
         }
 
         jobs: List[Dict[str, Any]] = []
-        for scen, kind in [(scen_known, "known_state"), (scen_obs, "observed")]:
-            scen_dir = raw_root / scen.scenario_id
-            if scen_dir.exists() and not args.overwrite:
-                skipped += 1
-                print(f"[INFO] scenario_id {scen.scenario_id} already exists in raw cache, skipped.")
-                continue
+        scen_dir = raw_root / scen_obs.scenario_id
+        if scen_dir.exists() and not args.overwrite:
+            skipped += 1
+            print(f"[INFO] scenario_id {scen_obs.scenario_id} already exists in raw cache, skipped.")
+        else:
             if scen_dir.exists() and args.overwrite:
                 ensure_removed(scen_dir)
-            jobs.append({"scenario": scen, "kind": kind})
+            jobs.append({"scenario": scen_obs, "kind": "observed"})
 
         if jobs:
             tasks.append({

@@ -17,8 +17,6 @@ from torch.utils.data import DataLoader
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from src.datasets import SensorStandardizer, LeakScenarioCorpus, LeakWindowDataset
-from src.models.predictor import NormalPredictorTCN, NormalPredictorGRU
-from src.models.adaptive_predictor import AdaptivePredictor, build_sensor_static_and_topology
 from src.models.lightweight_predictor import LightweightTCNPredictor
 from src.models.detector import LeakDetector, LeakDetectorLoss
 from src.eval.window_evaluator import PipeDistanceOracle, DetectorEvaluator
@@ -68,90 +66,29 @@ def _filter_ok(rows: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [r for r in rows if str(r.get("status", "ok")).lower() == "ok"]
 
 
-def load_predictor(
-    ckpt_path: str | Path,
-    device: torch.device,
-    *,
-    inp_path: Optional[str | Path] = None,
-) -> Tuple[nn.Module, Dict[str, Any], Dict[str, Any]]:
+def load_predictor(ckpt_path: str | Path, device: torch.device) -> Tuple[nn.Module, Dict[str, Any]]:
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
-    sensor_ids = [str(s) for s in ckpt["sensor_ids"]]
 
-    # New lightweight predictor checkpoint.
     model_family = str(ckpt.get("model_family", ckpt.get("arch", ""))).lower()
-    if model_family == "lightweight_tcn":
-        model_config = dict(ckpt.get("model_config", {}))
-        if not model_config:
-            raise ValueError("Lightweight predictor checkpoint must contain model_config")
-        model = LightweightTCNPredictor(**model_config)
-        model.load_state_dict(ckpt["model_state_dict"])
-        model.to(device)
-        model.eval()
-        predictor_runtime = {
-            "is_adaptive": False,
-            "is_lightweight": True,
-            "sensor_static": None,
-            "topology_bias": None,
-        }
-        return model, ckpt, predictor_runtime
-
-    # New adaptive predictor checkpoint.
-    if isinstance(ckpt.get("model_config", None), dict) and "model_state_dict" in ckpt:
-        if inp_path is None:
-            raise ValueError("AdaptivePredictor checkpoint requires inp_path to rebuild sensor_static/topology_bias")
-        model_config = dict(ckpt["model_config"])
-        anchor_k = int(ckpt.get("anchor_k", max(0, int(model_config.get("sensor_static_dim", 3)) - 3)))
-        use_topology_bias = bool(ckpt.get("use_topology_bias", True))
-        sensor_static, topology_bias, _ = build_sensor_static_and_topology(
-            inp_path=inp_path,
-            sensor_ids=sensor_ids,
-            anchor_k=anchor_k,
-            include_region=(anchor_k > 0),
-            include_topology_bias=use_topology_bias,
+    if model_family != "lightweight_tcn":
+        raise ValueError(
+            f"Unsupported predictor checkpoint model_family/arch={model_family!r}. "
+            "This detector training script only supports LightweightTCNPredictor checkpoints."
         )
-        if int(model_config.get("sensor_static_dim", -1)) != int(sensor_static.shape[1]):
-            raise ValueError(
-                f"AdaptivePredictor sensor_static_dim mismatch: checkpoint={model_config.get('sensor_static_dim')}, "
-                f"rebuilt={int(sensor_static.shape[1])}. Check anchor_k/use_topology_bias/INP settings."
-            )
 
-        # Be defensive if metadata keys were stored inside model_config.
-        model_config.pop("anchor_k", None)
-        model_config.pop("use_topology_bias", None)
-        model = AdaptivePredictor(
-            **model_config,
-            sensor_static=sensor_static,
-            topology_bias=topology_bias,
-        )
-        model.load_state_dict(ckpt["model_state_dict"])
-        model.to(device)
-        model.eval()
-        predictor_runtime = {
-            "is_adaptive": True,
-            "is_lightweight": False,
-            "sensor_static": sensor_static.to(device),
-            "topology_bias": None if topology_bias is None else topology_bias.to(device),
-        }
-        return model, ckpt, predictor_runtime
+    model_config = dict(ckpt.get("model_config", {}))
+    if not model_config:
+        raise ValueError("Lightweight predictor checkpoint must contain model_config")
+    if "model_state_dict" not in ckpt:
+        raise KeyError("Lightweight predictor checkpoint must contain model_state_dict")
+    if "sensor_ids" not in ckpt:
+        raise KeyError("Lightweight predictor checkpoint must contain sensor_ids")
 
-    # Backward-compatible old predictor checkpoint.
-    arch = ckpt.get("arch", "tcn")
-    s = len(sensor_ids)
-    if arch == "gru":
-        model = NormalPredictorGRU(num_sensors=s, time_dim=9)
-    else:
-        model = NormalPredictorTCN(num_sensors=s, time_dim=9)
-    model.load_state_dict(ckpt["model_state"])
+    model = LightweightTCNPredictor(**model_config)
+    model.load_state_dict(ckpt["model_state_dict"])
     model.to(device)
     model.eval()
-    predictor_runtime = {
-        "is_adaptive": False,
-        "is_lightweight": False,
-        "sensor_static": None,
-        "topology_bias": None,
-    }
-    return model, ckpt, predictor_runtime
-
+    return model, ckpt
 
 def load_pipe_ids_from_inp(inp_path: str | Path) -> List[str]:
     """Read EPANET pipe ids in [PIPES] order without importing WNTR in this script."""
@@ -185,7 +122,6 @@ def build_predictor_outputs_from_segment(
     l_pred: int,
     l_det: int,
     device: Optional[torch.device] = None,
-    predictor_runtime: Optional[Dict[str, Any]] = None,
 ) -> torch.Tensor:
     """Return predictor outputs aligned to the detector window.
 
@@ -208,30 +144,15 @@ def build_predictor_outputs_from_segment(
 
     xs = []
     xt = []
-    tt = []
     for kk in range(l_det):
         k = l_pred + kk
         xs.append(noisy_seg[:, k - l_pred : k, :])
         xt.append(time_seg[:, k - l_pred : k, :])
-        tt.append(time_seg[:, k, :])
 
     x = torch.cat(xs, dim=0)
     tfeat = torch.cat(xt, dim=0)
-    ttarget = torch.cat(tt, dim=0)
 
-    runtime = predictor_runtime or {}
-    if bool(runtime.get("is_adaptive", False)):
-        y_hat = predictor(
-            x,
-            tfeat,
-            ttarget,
-            sensor_static=runtime.get("sensor_static", None),
-            topology_bias=runtime.get("topology_bias", None),
-        )
-    elif bool(runtime.get("is_lightweight", False)):
-        y_hat = predictor(x, tfeat, ttarget, return_dict=False)
-    else:
-        y_hat = predictor(x, tfeat)
+    y_hat = predictor(x, tfeat, return_dict=False)
 
     if isinstance(y_hat, dict):
         y_hat = y_hat["pred"]
@@ -250,7 +171,6 @@ def precompute_predictor_for_corpus(
     corpus: LeakScenarioCorpus,
     scene_indices: Sequence[int],
     predictor: nn.Module,
-    predictor_runtime: Optional[Dict[str, Any]],
     l_pred: int,
     device: torch.device,
     batch_size: int = 8192,
@@ -284,25 +204,11 @@ def precompute_predictor_for_corpus(
             ts = target_times[start: start + batch_size]
             x_hist_np = np.stack([x_all[t - int(l_pred): t, :] for t in ts], axis=0).astype(np.float32, copy=False)
             time_hist_np = np.stack([t_all[t - int(l_pred): t, :] for t in ts], axis=0).astype(np.float32, copy=False)
-            time_target_np = np.stack([t_all[t, :] for t in ts], axis=0).astype(np.float32, copy=False)
 
             x_hist = torch.from_numpy(np.ascontiguousarray(x_hist_np)).to(device)
             time_hist = torch.from_numpy(np.ascontiguousarray(time_hist_np)).to(device)
-            time_target = torch.from_numpy(np.ascontiguousarray(time_target_np)).to(device)
 
-            runtime = predictor_runtime or {}
-            if bool(runtime.get("is_adaptive", False)):
-                y_hat = predictor(
-                    x_hist,
-                    time_hist,
-                    time_target,
-                    sensor_static=runtime.get("sensor_static", None),
-                    topology_bias=runtime.get("topology_bias", None),
-                )
-            elif bool(runtime.get("is_lightweight", False)):
-                y_hat = predictor(x_hist, time_hist, return_dict=False)
-            else:
-                y_hat = predictor(x_hist, time_hist)
+            y_hat = predictor(x_hist, time_hist, return_dict=False)  # LightweightTCNPredictor.forward
             if isinstance(y_hat, dict):
                 y_hat = y_hat["pred"]
             if y_hat.dim() == 3:
@@ -327,7 +233,6 @@ def prepare_detector_inputs(
     l_pred: int,
     l_det: int,
     device: torch.device,
-    predictor_runtime: Optional[Dict[str, Any]] = None,
     predictor_pred_seg: Optional[torch.Tensor] = None,
 ) -> Dict[str, torch.Tensor]:
     if residual_source == "predictor":
@@ -345,7 +250,6 @@ def prepare_detector_inputs(
                     l_pred=l_pred,
                     l_det=l_det,
                     device=device,
-                    predictor_runtime=predictor_runtime,
                 )
         residual = obs_seq - pred_seq
     elif residual_source == "oracle":
@@ -481,7 +385,6 @@ def make_prepare_inputs_fn(
     detector: LeakDetector,
     residual_source: str,
     predictor: Optional[nn.Module],
-    predictor_runtime: Optional[Dict[str, Any]],
     l_pred: int,
     l_det: int,
 ):
@@ -498,7 +401,6 @@ def make_prepare_inputs_fn(
             l_pred=l_pred,
             l_det=l_det,
             device=device,
-            predictor_runtime=predictor_runtime,
             predictor_pred_seg=batch.get("predictor_pred_seg", None).to(device) if batch.get("predictor_pred_seg", None) is not None else None,
         )
 
@@ -551,7 +453,6 @@ def train_one_epoch(
     *,
     residual_source: str,
     predictor: Optional[nn.Module],
-    predictor_runtime: Optional[Dict[str, Any]],
     l_pred: int,
     l_det: int,
     loss_fn: LeakDetectorLoss,
@@ -597,7 +498,6 @@ def train_one_epoch(
             l_pred=l_pred,
             l_det=l_det,
             device=device,
-            predictor_runtime=predictor_runtime,
             predictor_pred_seg=predictor_pred_seg,
         )
         out = detector.forward(**detector_inputs)
@@ -734,7 +634,7 @@ def main() -> None:
         if args.severity_calibrate:
             print(f"{now()} severity_calibrate=True; only severity_head parameters will be trainable")
 
-    predictor, predictor_ckpt, predictor_runtime = load_predictor(args.predictor_ckpt, device, inp_path=args.inp_path)
+    predictor, predictor_ckpt = load_predictor(args.predictor_ckpt, device)
     sensor_ids: List[str] = list(predictor_ckpt["sensor_ids"])
     std_mean = predictor_ckpt.get("standardizer_mean", None)
     std_std = predictor_ckpt.get("standardizer_std", None)
@@ -832,7 +732,6 @@ def main() -> None:
             corpus=corpus,
             scene_indices=selected_scene_indices,
             predictor=predictor,
-            predictor_runtime=predictor_runtime,
             l_pred=args.l_pred,
             device=device,
             batch_size=args.precompute_predictor_batch_size,
@@ -906,12 +805,10 @@ def main() -> None:
             print(f"{now()} ===== residual_source={residual_source} =====")
 
         predictor_used = predictor if residual_source == "predictor" else None
-        predictor_runtime_used = predictor_runtime if residual_source == "predictor" else None
         prepare_inputs_fn = make_prepare_inputs_fn(
             detector=detector,
             residual_source=residual_source,
             predictor=predictor_used,
-            predictor_runtime=predictor_runtime_used,
             l_pred=args.l_pred,
             l_det=args.l_det,
         )
@@ -949,7 +846,6 @@ def main() -> None:
                 device,
                 residual_source=residual_source,
                 predictor=predictor_used,
-                predictor_runtime=predictor_runtime_used,
                 l_pred=args.l_pred,
                 l_det=args.l_det,
                 loss_fn=loss_fn,
