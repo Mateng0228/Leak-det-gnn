@@ -208,7 +208,7 @@ def precompute_predictor_for_corpus(
             x_hist = torch.from_numpy(np.ascontiguousarray(x_hist_np)).to(device)
             time_hist = torch.from_numpy(np.ascontiguousarray(time_hist_np)).to(device)
 
-            y_hat = predictor(x_hist, time_hist, return_dict=False)  # LightweightTCNPredictor.forward
+            y_hat = predictor(x_hist, time_hist, return_dict=False)
             if isinstance(y_hat, dict):
                 y_hat = y_hat["pred"]
             if y_hat.dim() == 3:
@@ -352,6 +352,51 @@ def split_scene_rows(
             "train": int(train_scene_count),
             "val": int(val_scene_count),
             "test": int(test_scene_count),
+        },
+        "total_selected": {k: int(len(v)) for k, v in plan.items()},
+        "per_pipe": per_pipe,
+    }
+    return plan, debug
+
+
+def split_scene_rows_for_eval_only(rows: Sequence[Dict[str, Any]], *, test_scene_count: int, seed: int) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, Any]]:
+    """Build a test-only plan for eval-only mode."""
+    if not rows:
+        raise ValueError("No scene rows to split")
+
+    by_pipe: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        by_pipe[str(r["pipe_id"])].append(dict(r))
+
+    rng = random.Random(seed)
+    plan: Dict[str, List[Dict[str, Any]]] = {"train": [], "val": [], "test": []}
+    per_pipe: Dict[str, Any] = {}
+    limit = int(test_scene_count)
+    for pipe_id in sorted(by_pipe.keys()):
+        pipe_rows = list(by_pipe[pipe_id])
+        rng.shuffle(pipe_rows)
+        n_avail = len(pipe_rows)
+        n_select = n_avail if limit <= 0 else min(limit, n_avail)
+        test_rows = pipe_rows[:n_select]
+        for rr in test_rows:
+            rr["split"] = "test"
+            plan["test"].append(rr)
+        per_pipe[pipe_id] = {
+            "available": int(n_avail),
+            "requested_total": int(limit) if limit > 0 else "all",
+            "train": 0,
+            "val": 0,
+            "test": int(len(test_rows)),
+            "shortage": 0,
+        }
+
+    rng.shuffle(plan["test"])
+    debug = {
+        "num_pipes": int(len(by_pipe)),
+        "requested_per_pipe": {
+            "train": 0,
+            "val": 0,
+            "test": int(limit) if limit > 0 else "all",
         },
         "total_selected": {k: int(len(v)) for k, v in plan.items()},
         "per_pipe": per_pipe,
@@ -546,6 +591,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--precompute_predictor", action="store_true", help="precompute predictor outputs once per selected scene and reuse them for predictor residuals")
     ap.add_argument("--precompute_predictor_batch_size", type=int, default=8192, help="number of one-step predictor windows per precompute forward batch")
     ap.add_argument("--severity_calibrate", action="store_true", help="freeze detector except severity_head and train only severity calibration")
+    ap.add_argument("--eval_only", action="store_true", help="load --init_detector_ckpt and evaluate only on the test split without training")
 
     ap.add_argument("--l_pred", type=int, default=36)
     ap.add_argument("--l_det", type=int, default=36)
@@ -622,6 +668,8 @@ def main() -> None:
     set_seed(args.seed)
     if args.severity_calibrate and not args.init_detector_ckpt:
         raise ValueError("--severity_calibrate requires --init_detector_ckpt")
+    if args.eval_only and not args.init_detector_ckpt:
+        raise ValueError("--eval_only requires --init_detector_ckpt")
 
     if not args.quiet:
         print(f"{now()} device={device} seed={args.seed}")
@@ -633,6 +681,8 @@ def main() -> None:
             print(f"{now()} init_detector_ckpt={args.init_detector_ckpt}")
         if args.severity_calibrate:
             print(f"{now()} severity_calibrate=True; only severity_head parameters will be trainable")
+        if args.eval_only:
+            print(f"{now()} eval_only=True; skip training/validation and evaluate test split only")
 
     predictor, predictor_ckpt = load_predictor(args.predictor_ckpt, device)
     sensor_ids: List[str] = list(predictor_ckpt["sensor_ids"])
@@ -644,20 +694,27 @@ def main() -> None:
 
     pipe_ids_in_order = load_pipe_ids_from_inp(args.inp_path)
     all_rows = load_scene_rows(Path(args.data_root))
-    scene_plan, plan_debug = split_scene_rows(
-        all_rows,
-        train_scene_count=args.train_scene_count,
-        val_scene_count=args.val_scene_count,
-        test_scene_count=args.test_scene_count,
-        seed=args.seed,
-    )
+    if args.eval_only:
+        scene_plan, plan_debug = split_scene_rows_for_eval_only(
+            all_rows,
+            test_scene_count=args.test_scene_count,
+            seed=args.seed,
+        )
+    else:
+        scene_plan, plan_debug = split_scene_rows(
+            all_rows,
+            train_scene_count=args.train_scene_count,
+            val_scene_count=args.val_scene_count,
+            test_scene_count=args.test_scene_count,
+            seed=args.seed,
+        )
 
     if not args.quiet:
         for split_name in ("train", "val", "test"):
             info = summarize_rows(scene_plan.get(split_name, []))
             print(f"{now()} split={split_name} summary={info}")
         shortage = {p: d for p, d in plan_debug["per_pipe"].items() if int(d.get("shortage", 0)) > 0}
-        if shortage:
+        if shortage and not args.eval_only:
             print(f"{now()} [WARN] some pipes have fewer scenes than requested; num_shortage_pipes={len(shortage)}")
 
     all_scene_rows: List[Dict[str, Any]] = []
@@ -685,32 +742,36 @@ def main() -> None:
     val_scene_indices = corpus.scene_idx_from_rows(scene_plan["val"])
     test_scene_indices = corpus.scene_idx_from_rows(scene_plan["test"])
 
-    train_ds = LeakWindowDataset(
-        corpus,
-        train_scene_indices,
-        train_mode=True,
-        l_pred_steps=args.l_pred,
-        l_det_steps=args.l_det,
-        leak_samples_per_scene=args.leak_samples_per_scene,
-        noleak_samples_per_scene=args.noleak_samples_per_scene,
-        severity_scale=args.severity_scale,
-        eval_source=args.eval_source,
-        eval_stride=args.eval_stride,
-        seed=args.seed,
-        use_precomputed_predictor=bool(args.precompute_predictor and "predictor" in args.residual_sources),
-    )
-    val_ds = LeakWindowDataset(
-        corpus,
-        val_scene_indices,
-        train_mode=False,
-        l_pred_steps=args.l_pred,
-        l_det_steps=args.l_det,
-        severity_scale=args.severity_scale,
-        eval_source=args.eval_source,
-        eval_stride=args.eval_stride,
-        seed=args.seed + 1,
-        use_precomputed_predictor=bool(args.precompute_predictor and "predictor" in args.residual_sources),
-    )
+    if args.eval_only:
+        train_ds = None
+        val_ds = None
+    else:
+        train_ds = LeakWindowDataset(
+            corpus,
+            train_scene_indices,
+            train_mode=True,
+            l_pred_steps=args.l_pred,
+            l_det_steps=args.l_det,
+            leak_samples_per_scene=args.leak_samples_per_scene,
+            noleak_samples_per_scene=args.noleak_samples_per_scene,
+            severity_scale=args.severity_scale,
+            eval_source=args.eval_source,
+            eval_stride=args.eval_stride,
+            seed=args.seed,
+            use_precomputed_predictor=bool(args.precompute_predictor and "predictor" in args.residual_sources),
+        )
+        val_ds = LeakWindowDataset(
+            corpus,
+            val_scene_indices,
+            train_mode=False,
+            l_pred_steps=args.l_pred,
+            l_det_steps=args.l_det,
+            severity_scale=args.severity_scale,
+            eval_source=args.eval_source,
+            eval_stride=args.eval_stride,
+            seed=args.seed + 1,
+            use_precomputed_predictor=bool(args.precompute_predictor and "predictor" in args.residual_sources),
+        )
     test_ds = LeakWindowDataset(
         corpus,
         test_scene_indices,
@@ -740,8 +801,8 @@ def main() -> None:
         if not args.quiet:
             print(f"{now()} [precompute_predictor] done")
 
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
-    val_loader = DataLoader(val_ds, batch_size=args.eval_batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
+    train_loader = None if train_ds is None else DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
+    val_loader = None if val_ds is None else DataLoader(val_ds, batch_size=args.eval_batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
     test_loader = DataLoader(test_ds, batch_size=args.eval_batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
 
     detector = LeakDetector(
@@ -812,6 +873,22 @@ def main() -> None:
             l_pred=args.l_pred,
             l_det=args.l_det,
         )
+        if args.eval_only:
+            _ = _load_detector_checkpoint(detector, args.init_detector_ckpt, device)
+            test_metrics = evaluator.evaluate(
+                detector,
+                test_loader,
+                device,
+                prepare_inputs_fn=prepare_inputs_fn,
+                loss_fn=loss_fn,
+            )
+            print(evaluator.format_brief(f"{residual_source} - TEST", test_metrics))
+            summary["results"][residual_source] = {
+                "eval_only": True,
+                "detector_ckpt": str(args.init_detector_ckpt),
+                "test_metrics": test_metrics,
+            }
+            continue
         best_metric: Optional[float] = None
         best_epoch = -1
         best_path = out_dir / f"best_{residual_source}.ckpt"

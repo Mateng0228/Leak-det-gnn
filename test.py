@@ -1,6 +1,11 @@
-from typing import List, Optional
+from typing import Any, Optional, List, Tuple, Dict
 from pathlib import Path
 import random
+import torch
+import torch.nn as nn
+import numpy as np
+
+from src.models.lightweight_predictor import LightweightTCNPredictor
 
 def load_pipe_ids_from_inp(inp_path: str | Path) -> List[str]:
     """Read EPANET pipe ids in [PIPES] order without importing WNTR in this script."""
@@ -22,11 +27,34 @@ def load_pipe_ids_from_inp(inp_path: str | Path) -> List[str]:
         raise ValueError(f"No pipe ids found in [PIPES] section: {inp_path}")
     return pipe_ids
 
+def load_predictor(ckpt_path: str | Path, device: torch.device) -> Tuple[nn.Module, Dict[str, Any]]:
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+
+    model_family = str(ckpt.get("model_family", ckpt.get("arch", ""))).lower()
+    if model_family != "lightweight_tcn":
+        raise ValueError(
+            f"Unsupported predictor checkpoint model_family/arch={model_family!r}. "
+            "This detector training script only supports LightweightTCNPredictor checkpoints."
+        )
+
+    model_config = dict(ckpt.get("model_config", {}))
+    if not model_config:
+        raise ValueError("Lightweight predictor checkpoint must contain model_config")
+    if "model_state_dict" not in ckpt:
+        raise KeyError("Lightweight predictor checkpoint must contain model_state_dict")
+    if "sensor_ids" not in ckpt:
+        raise KeyError("Lightweight predictor checkpoint must contain sensor_ids")
+
+    model = LightweightTCNPredictor(**model_config)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.to(device)
+    model.eval()
+    return model, ckpt
+
 
 if __name__ == "__main__":
     inp_path = "data/raw/L-TOWN-A/L-TOWN_AreaA.inp"
     pipe_ids = load_pipe_ids_from_inp(inp_path)
-
-    rng = random.Random(42)
+    rng = random.Random(302)
     rng.shuffle(pipe_ids)
-    print(pipe_ids[:5])
+    print(pipe_ids[:10])

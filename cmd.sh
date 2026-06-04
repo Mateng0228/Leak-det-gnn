@@ -1,12 +1,5 @@
 # python -u src/data_gen/normal_generation.py \
 #   --config configs/sim_LTA.yaml \
-#   --output_root data/simulate/L-TOWN-A/normal/normal_200x14d \
-#   --n_scenarios 200 --duration_list 14d \
-#   --num_workers 20 \
-#   --groups_per_shard 100 \
-#   --seed 42
-# python -u src/data_gen/normal_generation.py \
-#   --config configs/sim_LTA.yaml \
 #   --output_root data/simulate/L-TOWN-A/normal/p598_200x14d \
 #   --known_state data/temp/known_state.json \
 #   --n_scenarios 200 --duration_list 14d \
@@ -55,11 +48,34 @@
 #   --select_metric success_at_300 \
 #   --epochs 10 --seed 42 --log_every 500
 
+
+
 # python -u scripts/train_lightweight_predictor.py \
-#   --data_path data/simulate/L-TOWN-A/normal/p598_200x14d \
+#   --data_path data/simulate/L-TOWN-A/normal/p223_200x14d \
+#   --checkpoint results/L-TOWN-A/predictor_normal.pt \
 #   --train_scene_count 160 --val_scene_count 20 --test_scene_count 20 \
 #   --sampling_mode epoch_random --samples_per_epoch 100000 --eval_stride 4 \
-#   --loss_type mse \
-#   --best_metric rmse \
-#   --best_suffix p598 \
-#   --epochs 10 --seed 42 --log_every 100
+#   --loss_type mse --best_metric rmse \
+#   --lr 5e-5 \
+#   --best_suffix v1 \
+#   --epochs 30 --seed 42 --log_every 100
+# python -u scripts/train_detector.py \
+#   --data_root data/simulate/L-TOWN-A/leakage/inc_p223_sc6 \
+#   --predictor_ckpt results/Tmp/best_v1.pt \
+#   --init_detector_ckpt results/L-TOWN-A/detector_normal.ckpt \
+#   --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+#   --residual_sources predictor --precompute_predictor --eval_only \
+#   --test_scene_count 6 --test_stride 8 \
+#   --select_metric success_at_300 \
+#   --seed 42
+# python -u scripts/train_detector.py \
+#   --data_root data/simulate/L-TOWN-A/leakage/inc_p223_sc9 \
+#   --predictor_ckpt results/Tmp/best_v1.pt \
+#   --init_detector_ckpt results/L-TOWN-A/detector_normal.ckpt \
+#   --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+#   --residual_sources predictor --precompute_predictor \
+#   --train_scene_count 5 --val_scene_count 2 --test_scene_count 2 --leak_samples_per_scene 30 --noleak_samples_per_scene 15 \
+#   --eval_stride 8 --test_stride 8 \
+#   --select_metric success_at_300 \
+#   --epochs 5 --lr 5e-5 --seed 42 --log_every 100
+
