@@ -29,6 +29,20 @@
 #   --seed 42
 
 
+# python -u scripts/train_detector.py \
+#   --data_root data/simulate/L-TOWN-A/leakage/single_sc36 \
+#   --predictor_ckpt results/L-TOWN-A/predictor_normal.pt \
+#   --init_detector_ckpt results/L-TOWN-A/detector_normal.ckpt \
+#   --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+#   --out_dir results/Tmp \
+#   --residual_sources predictor --precompute_predictor --severity_calibrate \
+#   --train_scene_count 24 --val_scene_count 6 --test_scene_count 6 --leak_samples_per_scene 60 --noleak_samples_per_scene 0 \
+#   --lr 5e-5 \
+#   --det_weight 0.0 --loc_weight 0.0 --severity_weight 1.0 \
+#   --eval_stride 8 --test_stride 8 \
+#   --select_metric severity_mae_m3h \
+#   --epochs 10 --seed 42 --log_every 500
+
 
 # python -u scripts/train_lightweight_predictor.py \
 #   --data_path data/simulate/L-TOWN-A/normal/normal_200x14d \
@@ -79,3 +93,20 @@
 #   --select_metric success_at_300 \
 #   --epochs 5 --lr 5e-5 --seed 42 --log_every 100
 
+
+python -u tests/calibration_sanity_check.py \
+  --data_root data/simulate/L-TOWN-A/leakage/single_sc36 \
+  --config configs/sim_LTA.yaml \
+  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --out_dir results/Tmp/calibration_check \
+  --calibrate_script scripts/calibrate_known_state.py \
+  --modes detector_event \
+  --scene_index 50 --max_detector_windows 32 \
+  --predictor_ckpt results/L-TOWN-A/predictor_normal.pt \
+  --detector_ckpt results/L-TOWN-A/detector_normal.ckpt \
+  --severity_output_mode normalized --severity_scale 32 \
+  --topk 30 \
+  --probe_pre 1h --calib_window_mode duration --calib_offset 15min --calib_duration 2h --rolling_steps 3 \
+  --sim_noise_mode config_noise \
+  --diameter_scale_min 0.5 --diameter_scale_max 1.5 \
+  --num_diameter_grid 30 --selection_tie_rel_tol 0.05

@@ -364,6 +364,28 @@ def _set_solver_options(wn: wntr.network.WaterNetworkModel, cfg: SimConfig, dura
         wn.options.hydraulic.unbalanced_value = cfg.simulation.solver.unbalanced.trials
 
 
+def _set_noise_switch(cfg: SimConfig, name: str, value: bool) -> None:
+    switches = getattr(cfg, "noise_switches", None)
+    if switches is None or not hasattr(switches, name):
+        return
+    try:
+        setattr(switches, name, bool(value))
+    except Exception:
+        pass
+
+
+def _apply_sim_noise_mode(cfg: SimConfig, sim_noise_mode: str) -> None:
+    mode = str(sim_noise_mode).lower().strip()
+    if mode == "config_noise":
+        return
+    if mode != "deterministic":
+        raise ValueError(f"Unknown sim_noise_mode={sim_noise_mode!r}; expected deterministic or config_noise")
+    # Keep the base INP and calendar-aligned base demand patterns, but disable
+    # random structure / pattern-profile / demand / sensor perturbations.
+    for name in ("structure", "pattern_profile", "demand", "sensors"):
+        _set_noise_switch(cfg, name, False)
+
+
 def run_pressure_simulation(
     *,
     base_cfg: SimConfig,
@@ -372,12 +394,14 @@ def run_pressure_simulation(
     ramp_update_minutes: int,
     ramp_shape: str,
     default_discharge_coeff: float,
+    sim_noise_mode: str = "deterministic",
 ) -> Dict[str, Any]:
     """Run a WNTR simulation and return noiseless sensor pressure + all-node pressure."""
     np.random.seed(int(scenario_seed))
     random.seed(int(scenario_seed))
 
     cfg = clone_cfg(base_cfg)
+    _apply_sim_noise_mode(cfg, sim_noise_mode)
     try:
         cfg.meta.random_seed = int(scenario_seed)
     except Exception:
@@ -397,7 +421,7 @@ def run_pressure_simulation(
     _set_solver_options(wn, cfg, duration_seconds=duration_seconds, step_min=step_min)
 
     time_index_all = build_time_index(start_dt, duration_seconds=duration_seconds, step_min=step_min)
-    ex._apply_pattern_and_demand_noise(wn, time_index=time_index_all, step_min=step_min)  # pylint: disable=protected-access
+    ex._apply_pattern_and_demand_noise(wn, time_index=time_index_all, step_min=step_min)
 
     enable_wntr_leak_area_setter()
     ex._inject_leaks_with_ramp(
@@ -470,36 +494,67 @@ def read_observed_pressure_csv(path: str | Path) -> pd.DataFrame:
     return vals.astype(float)
 
 
-def window_mean(df: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp, *, name: str) -> pd.Series:
+def select_window_frame(df: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp, *, name: str) -> pd.DataFrame:
     start = pd.Timestamp(start)
     end = pd.Timestamp(end)
     if end <= start:
         raise ValueError(f"Invalid window for {name}: {start} -> {end}")
     idx = pd.DatetimeIndex(df.index)
     mask = (idx >= start) & (idx < end)
-    sub = df.loc[mask]
+    sub = df.loc[mask].copy()
     if sub.empty:
         # Fallback to inclusive end, helpful when duration is one exact sampling step.
         mask = (idx >= start) & (idx <= end)
-        sub = df.loc[mask]
+        sub = df.loc[mask].copy()
     if sub.empty:
         raise ValueError(f"No samples found for {name} window: {start} -> {end}")
-    return sub.mean(axis=0, skipna=True)
+    return sub
 
 
-def _aligned_arrays(obs_bar: pd.Series, sim_s_bar: pd.Series, sim_sb_bar: pd.Series, sensor_ids: Sequence[str]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    missing_obs = [s for s in sensor_ids if s not in obs_bar.index]
-    missing_s = [s for s in sensor_ids if s not in sim_s_bar.index]
-    missing_sb = [s for s in sensor_ids if s not in sim_sb_bar.index]
+def rolling_mean_frame(df: pd.DataFrame, rolling_steps: int, *, name: str) -> pd.DataFrame:
+    rolling_steps = int(rolling_steps)
+    if rolling_steps <= 0:
+        raise ValueError(f"rolling_steps must be positive for {name}")
+    if df.empty:
+        raise ValueError(f"Cannot smooth empty frame: {name}")
+    if len(df) < rolling_steps:
+        raise ValueError(f"Not enough samples for rolling mean of {name}: n={len(df)}, rolling_steps={rolling_steps}")
+    out = df.sort_index().rolling(window=rolling_steps, min_periods=rolling_steps).mean().dropna(how="all")
+    if out.empty:
+        raise ValueError(f"Rolling mean produced no samples for {name}")
+    return out
+
+
+def prepare_metric_frame(df: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp, *, rolling_steps: int, name: str) -> pd.DataFrame:
+    sub = select_window_frame(df, start, end, name=name)
+    return rolling_mean_frame(sub, rolling_steps, name=name)
+
+
+def _aligned_frames(
+    obs_frame: pd.DataFrame,
+    sim_s_frame: pd.DataFrame,
+    sim_sb_frame: pd.DataFrame,
+    sensor_ids: Sequence[str],
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[str], pd.DatetimeIndex]:
+    missing_obs = [s for s in sensor_ids if s not in obs_frame.columns]
+    missing_s = [s for s in sensor_ids if s not in sim_s_frame.columns]
+    missing_sb = [s for s in sensor_ids if s not in sim_sb_frame.columns]
     if missing_obs or missing_s or missing_sb:
         raise ValueError(f"Missing sensors for calibration: obs={missing_obs[:5]}, simS={missing_s[:5]}, simSB={missing_sb[:5]}")
-    obs = obs_bar.loc[list(sensor_ids)].to_numpy(dtype=np.float64)
-    sim_s = sim_s_bar.loc[list(sensor_ids)].to_numpy(dtype=np.float64)
-    sim_sb = sim_sb_bar.loc[list(sensor_ids)].to_numpy(dtype=np.float64)
-    mask = np.isfinite(obs) & np.isfinite(sim_s) & np.isfinite(sim_sb)
-    if int(mask.sum()) <= 0:
-        raise ValueError("No finite sensor values after alignment")
-    return obs[mask], sim_s[mask], sim_sb[mask]
+
+    common_idx = pd.DatetimeIndex(obs_frame.index).intersection(pd.DatetimeIndex(sim_s_frame.index)).intersection(pd.DatetimeIndex(sim_sb_frame.index))
+    common_idx = common_idx.sort_values()
+    if len(common_idx) == 0:
+        raise ValueError("No common timestamps after rolling smoothing; check calibration window and simulation time range")
+
+    cols = list(sensor_ids)
+    obs = obs_frame.loc[common_idx, cols].to_numpy(dtype=np.float64)
+    sim_s = sim_s_frame.loc[common_idx, cols].to_numpy(dtype=np.float64)
+    sim_sb = sim_sb_frame.loc[common_idx, cols].to_numpy(dtype=np.float64)
+    finite = np.isfinite(obs) & np.isfinite(sim_s) & np.isfinite(sim_sb)
+    if int(finite.sum()) <= 0:
+        raise ValueError("No finite pressure values after alignment")
+    return obs, sim_s, sim_sb, cols, common_idx
 
 
 def rmse(x: np.ndarray) -> float:
@@ -514,6 +569,11 @@ def mae(x: np.ndarray) -> float:
 def cosine(a: np.ndarray, b: np.ndarray, eps: float = 1e-12) -> float:
     a = np.asarray(a, dtype=np.float64)
     b = np.asarray(b, dtype=np.float64)
+    mask = np.isfinite(a) & np.isfinite(b)
+    if int(mask.sum()) <= 0:
+        return 0.0
+    a = a[mask]
+    b = b[mask]
     na = float(np.linalg.norm(a))
     nb = float(np.linalg.norm(b))
     if na <= eps or nb <= eps:
@@ -523,12 +583,13 @@ def cosine(a: np.ndarray, b: np.ndarray, eps: float = 1e-12) -> float:
 
 def compute_metrics(
     *,
-    obs_bar: pd.Series,
-    sim_s_bar: pd.Series,
-    sim_sb_bar: pd.Series,
+    obs_frame: pd.DataFrame,
+    sim_s_frame: pd.DataFrame,
+    sim_sb_frame: pd.DataFrame,
     sensor_ids: Sequence[str],
 ) -> Dict[str, float]:
-    obs, sim_s, sim_sb = _aligned_arrays(obs_bar, sim_s_bar, sim_sb_bar, sensor_ids)
+    obs, sim_s, sim_sb, _cols, common_idx = _aligned_frames(obs_frame, sim_s_frame, sim_sb_frame, sensor_ids)
+    finite = np.isfinite(obs) & np.isfinite(sim_s) & np.isfinite(sim_sb)
 
     residual_baseline = obs - sim_s
     residual_candidate = obs - sim_sb
@@ -536,26 +597,35 @@ def compute_metrics(
     r_sim = sim_sb - sim_s
     delta = r_obs - r_sim
 
-    drop_obs = np.maximum(-r_obs, 0.0)
-    drop_sim = np.maximum(-r_sim, 0.0)
-    norm_obs = float(np.linalg.norm(drop_obs))
-    norm_sim = float(np.linalg.norm(drop_sim))
+    residual_baseline_valid = residual_baseline[finite]
+    residual_candidate_valid = residual_candidate[finite]
+    delta_valid = delta[finite]
+
+    drop_obs_mat = np.where(finite, np.maximum(-r_obs, 0.0), np.nan)
+    drop_sim_mat = np.where(finite, np.maximum(-r_sim, 0.0), np.nan)
+    drop_obs = np.nanmean(drop_obs_mat, axis=0)
+    drop_sim = np.nanmean(drop_sim_mat, axis=0)
+    valid_drop = np.isfinite(drop_obs) & np.isfinite(drop_sim)
+    norm_obs = float(np.linalg.norm(drop_obs[valid_drop])) if np.any(valid_drop) else 0.0
+    norm_sim = float(np.linalg.norm(drop_sim[valid_drop])) if np.any(valid_drop) else 0.0
 
     return {
-        "baseline_abs_rmse": rmse(residual_baseline),
-        "baseline_abs_mae": mae(residual_baseline),
-        "candidate_abs_rmse": rmse(residual_candidate),
-        "candidate_abs_mae": mae(residual_candidate),
-        "abs_rmse_improvement": rmse(residual_baseline) - rmse(residual_candidate),
-        "delta_rmse": rmse(delta),
-        "delta_mae": mae(delta),
+        "baseline_abs_rmse": rmse(residual_baseline_valid),
+        "baseline_abs_mae": mae(residual_baseline_valid),
+        "candidate_abs_rmse": rmse(residual_candidate_valid),
+        "candidate_abs_mae": mae(residual_candidate_valid),
+        "abs_rmse_improvement": rmse(residual_baseline_valid) - rmse(residual_candidate_valid),
+        "delta_rmse": rmse(delta_valid),
+        "delta_mae": mae(delta_valid),
         "drop_cos": cosine(drop_obs, drop_sim),
-        "mean_abs_obs_drop": float(np.mean(np.abs(drop_obs))),
-        "mean_abs_sim_drop": float(np.mean(np.abs(drop_sim))),
+        "mean_abs_obs_drop": float(np.nanmean(drop_obs)) if np.any(np.isfinite(drop_obs)) else 0.0,
+        "mean_abs_sim_drop": float(np.nanmean(drop_sim)) if np.any(np.isfinite(drop_sim)) else 0.0,
         "norm_obs_drop": norm_obs,
         "norm_sim_drop": norm_sim,
         "norm_ratio": float(norm_sim / max(norm_obs, 1e-12)),
-        "n_sensors_used": int(len(obs)),
+        "n_sensors_used": int(np.any(finite, axis=0).sum()),
+        "n_time_used": int(len(common_idx)),
+        "n_values_used": int(finite.sum()),
     }
 
 
@@ -684,8 +754,12 @@ def append_calibrated_event(
             "candidate_scores_csv": str(candidate_scores_csv),
             "calib_window_start": str(calib_window_start),
             "calib_window_end": str(calib_window_end),
-            "calib_start_offset": str(args.calib_start_offset),
-            "calib_window_duration": str(args.calib_window_duration),
+            "calib_offset": str(args.calib_offset),
+            "calib_window_mode": str(args.calib_window_mode),
+            "calib_duration": str(args.calib_duration),
+            "calib_ratio": float(args.calib_ratio),
+            "rolling_steps": int(args.rolling_steps),
+            "sim_noise_mode": str(args.sim_noise_mode),
             "target_flow_m3h": float(detector_event["target_flow_m3h"]),
             "local_head_m": float(selected.get("local_head_m", 0.0)),
             "local_head_source": str(selected.get("local_head_source", "")),
@@ -741,10 +815,12 @@ def main() -> None:
     ap.add_argument("--overwrite", action="store_true", default=False)
 
     # time configuration
-    ap.add_argument("--event_pre", type=str, default="3h", help="probe starts event_pre before event_datetime")
-    ap.add_argument("--event_post", type=str, default="2h", help="probe ends event_post after event_datetime")
-    ap.add_argument("--calib_start_offset", type=str, default="30min", help="offset after event_datetime to start pressure averaging")
-    ap.add_argument("--calib_window_duration", type=str, default="60min", help="duration of pressure averaging window")
+    ap.add_argument("--probe_pre", type=str, default="3h", help="probe starts probe_pre before event_datetime")
+    ap.add_argument("--calib_offset", type=str, default="30min", help="offset after event_datetime to start calibration")
+    ap.add_argument("--calib_window_mode", type=str, default="duration", choices=["duration", "ratio"], help="how to choose calibration window after calib_offset")
+    ap.add_argument("--calib_duration", type=str, default="60min", help="duration-mode calibration window length")
+    ap.add_argument("--calib_ratio", type=float, default=0.5, help="ratio-mode fraction of available post-offset observed time to use")
+    ap.add_argument("--rolling_steps", type=int, default=3, help="number of adjacent samples used by rolling mean before metric computation")
     ap.add_argument("--warmup_days", type=int, default=0, help="override cfg.simulation.warmup_days; default 0 for short probes")
 
     # diameter initialization / grid search
@@ -758,6 +834,7 @@ def main() -> None:
 
     # simulator options
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--sim_noise_mode", type=str, default="deterministic", choices=["deterministic", "config_noise"], help="deterministic disables random structure/demand noise; config_noise follows config noise switches")
     ap.add_argument("--ramp_update_minutes", type=int, default=15)
     ap.add_argument("--ramp_shape", type=str, default="quadratic", choices=["linear", "quadratic"])
     ap.add_argument("--allow_duplicate_pipe", action="store_true", default=False)
@@ -801,31 +878,53 @@ def main() -> None:
             raise ValueError("detector_event_json.candidates is empty after removing known pipes.")
 
     event_dt = pd.Timestamp(event["event_datetime"])
-    event_pre = parse_duration(args.event_pre)
-    event_post = parse_duration(args.event_post)
-    calib_start_offset = parse_duration(args.calib_start_offset)
-    calib_duration = parse_duration(args.calib_window_duration)
-    if event_pre < pd.Timedelta(0) or event_post <= pd.Timedelta(0):
-        raise ValueError("event_pre must be >=0 and event_post must be >0")
-    if calib_start_offset < pd.Timedelta(0) or calib_duration <= pd.Timedelta(0):
-        raise ValueError("calib_start_offset must be >=0 and calib_window_duration must be >0")
+    probe_pre = parse_duration(args.probe_pre)
+    calib_offset = parse_duration(args.calib_offset)
+    calib_duration = parse_duration(args.calib_duration)
+    if probe_pre < pd.Timedelta(0):
+        raise ValueError("probe_pre must be >=0")
+    if calib_offset < pd.Timedelta(0):
+        raise ValueError("calib_offset must be >=0")
+    if str(args.calib_window_mode).lower() == "duration" and calib_duration <= pd.Timedelta(0):
+        raise ValueError("calib_duration must be >0 when calib_window_mode='duration'")
+    if str(args.calib_window_mode).lower() == "ratio" and not (0.0 < float(args.calib_ratio) <= 1.0):
+        raise ValueError("calib_ratio must be in (0, 1] when calib_window_mode='ratio'")
+    if int(args.rolling_steps) <= 0:
+        raise ValueError("rolling_steps must be >0")
 
-    probe_start = event_dt - event_pre
-    probe_end = event_dt + event_post
-    calib_window_start = event_dt + calib_start_offset
-    calib_window_end = calib_window_start + calib_duration
-    if calib_window_end > probe_end:
-        raise ValueError(f"calibration window ends after probe_end: {calib_window_end} > {probe_end}. Increase --event_post or reduce calibration window.")
+    probe_start = event_dt - probe_pre
 
     observed_df = read_observed_pressure_csv(args.observed_pressure_csv)
     sensor_ids = [str(c) for c in observed_df.columns]
-    obs_bar = window_mean(observed_df, calib_window_start, calib_window_end, name="observed_pressure")
+    calib_window_start = event_dt + calib_offset
+    obs_available = observed_df.loc[pd.DatetimeIndex(observed_df.index) >= calib_window_start]
+    if obs_available.empty:
+        raise ValueError(f"No observed samples at or after calibration start: {calib_window_start}")
+    if str(args.calib_window_mode).lower() == "duration":
+        calib_window_end = calib_window_start + calib_duration
+    else:
+        obs_available = obs_available.sort_index()
+        n_available = int(len(obs_available))
+        n_use = max(1, int(math.ceil(n_available * float(args.calib_ratio))))
+        n_use = min(n_use, n_available)
+        # Add 1ns so select_window_frame's half-open [start, end) interval includes the last selected timestamp.
+        calib_window_end = pd.Timestamp(obs_available.index[n_use - 1]) + pd.Timedelta(nanoseconds=1)
+    probe_end = calib_window_end
+
+    obs_metric = prepare_metric_frame(
+        observed_df,
+        calib_window_start,
+        calib_window_end,
+        rolling_steps=int(args.rolling_steps),
+        name="observed_pressure",
+    )
 
     print(f"[INFO] state_id={state.get('state_id', 'state')} known_leaks={len(state.get('known_leaks', []))}")
     print(f"[INFO] event_datetime={event_dt} target_flow_m3h={event['target_flow_m3h']:.6f}")
     print(f"[INFO] candidates={len(event['candidates'])} sensor_count={len(sensor_ids)}")
     print(f"[INFO] probe range: {probe_start} -> {probe_end}")
-    print(f"[INFO] calibration pressure window: {calib_window_start} -> {calib_window_end}")
+    print(f"[INFO] calibration pressure window: {calib_window_start} -> {calib_window_end} mode={args.calib_window_mode}")
+    print(f"[INFO] rolling_steps={args.rolling_steps} sim_noise_mode={args.sim_noise_mode}")
 
     # Baseline known-state simulation S.
     scen_s = build_known_state_scenario(
@@ -841,10 +940,17 @@ def main() -> None:
         ramp_update_minutes=int(args.ramp_update_minutes),
         ramp_shape=str(args.ramp_shape),
         default_discharge_coeff=float(args.default_discharge_coeff),
+        sim_noise_mode=str(args.sim_noise_mode),
     )
-    sim_s_bar = window_mean(sim_s["sensors_gt"], calib_window_start, calib_window_end, name="sim_S_sensors")
+    sim_s_metric = prepare_metric_frame(
+        sim_s["sensors_gt"],
+        calib_window_start,
+        calib_window_end,
+        rolling_steps=int(args.rolling_steps),
+        name="sim_S_sensors",
+    )
 
-    scales = np.geomspace(float(args.diameter_scale_min), float(args.diameter_scale_max), int(args.num_diameter_grid))
+    scales = np.linspace(float(args.diameter_scale_min), float(args.diameter_scale_max), int(args.num_diameter_grid))
     candidate_best_rows: List[Dict[str, Any]] = []
     grid_rows: List[Dict[str, Any]] = []
 
@@ -863,7 +969,7 @@ def main() -> None:
             min_head_m=float(args.min_head_m),
         )
         if head_info["warning"]:
-            print(f"[WARN] {head_info["warning"]} for pipe {pipe_id}. Falling back to head_m.")
+            print(f"[WARN] {head_info['warning']} for pipe {pipe_id}. Falling back to head_m.")
         local_head = float(head_info["local_head_m"])
         area0 = initial_area_from_target_flow(
             float(event["target_flow_m3h"]),
@@ -896,12 +1002,19 @@ def main() -> None:
                 ramp_update_minutes=int(args.ramp_update_minutes),
                 ramp_shape=str(args.ramp_shape),
                 default_discharge_coeff=float(args.default_discharge_coeff),
+                sim_noise_mode=str(args.sim_noise_mode),
             )
-            sim_sb_bar = window_mean(sim_sb["sensors_gt"], calib_window_start, calib_window_end, name=f"sim_SB_{pipe_id}")
+            sim_sb_metric = prepare_metric_frame(
+                sim_sb["sensors_gt"],
+                calib_window_start,
+                calib_window_end,
+                rolling_steps=int(args.rolling_steps),
+                name=f"sim_SB_{pipe_id}",
+            )
             metrics = compute_metrics(
-                obs_bar=obs_bar,
-                sim_s_bar=sim_s_bar,
-                sim_sb_bar=sim_sb_bar,
+                obs_frame=obs_metric,
+                sim_s_frame=sim_s_metric,
+                sim_sb_frame=sim_sb_metric,
                 sensor_ids=sensor_ids,
             )
             row = {
@@ -980,6 +1093,9 @@ def main() -> None:
                 "probe_end": str(probe_end),
                 "calib_window_start": str(calib_window_start),
                 "calib_window_end": str(calib_window_end),
+                "calib_window_mode": str(args.calib_window_mode),
+                "rolling_steps": int(args.rolling_steps),
+                "sim_noise_mode": str(args.sim_noise_mode),
             },
             "args": vars(args),
         }
