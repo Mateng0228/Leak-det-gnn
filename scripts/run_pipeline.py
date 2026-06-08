@@ -1,14 +1,13 @@
 """
-Closed-loop WDS pipeline runner.
+run_pipeline.py
+Closed-loop WDS pipeline runner for pipeline_generation.py datasets.
 """
 
 from __future__ import annotations
 
 import argparse
-import copy
 import heapq
 import json
-import math
 import os
 import random
 import re
@@ -164,6 +163,17 @@ def copy_file(src: str | Path, dst: str | Path, *, overwrite: bool = True) -> Pa
         raise FileExistsError(f"destination exists: {dst_p}")
     shutil.copy2(src_p, dst_p)
     return dst_p
+
+
+def remove_dir(path: str | Path, *, keep: bool, quiet: bool = False) -> None:
+    p = Path(path)
+    if keep or not p.exists():
+        return
+    if not p.is_dir():
+        raise ValueError(f"Refusing to remove non-directory path: {p}")
+    shutil.rmtree(p)
+    if not quiet:
+        print(f"{now()} [CLEANUP] removed {p}")
 
 
 def run_command(cmd: List[str], *, log_dir: Path, name: str, quiet: bool = False) -> Dict[str, Any]:
@@ -380,26 +390,37 @@ def load_predictor(ckpt_path: str | Path, device: torch.device) -> Tuple[nn.Modu
 
 def load_detector(
     ckpt_path: str | Path,
-    *,
     inp_path: str | Path,
+    *,
     sensor_ids: Sequence[str],
-    fallback_pipe_ids: Sequence[str],
     device: torch.device,
     args: argparse.Namespace,
 ) -> Tuple[LeakDetector, Dict[str, Any], List[str]]:
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     ckpt_args = dict(ckpt.get("args", {}) or {})
-    pipe_ids = [str(x) for x in ckpt.get("pipe_ids_in_order", fallback_pipe_ids)]
+
     ckpt_sensor_ids = ckpt.get("sensor_ids", None)
-    if ckpt_sensor_ids is not None and list(map(str, ckpt_sensor_ids)) != list(map(str, sensor_ids)):
+    if ckpt_sensor_ids is None or len(ckpt_sensor_ids) == 0:
+        raise ValueError("detector checkpoint missing non-empty sensor_ids")
+    ckpt_sensor_ids = [str(x) for x in ckpt_sensor_ids]
+    if ckpt_sensor_ids != list(map(str, sensor_ids)):
         raise ValueError("sensor_ids mismatch between predictor checkpoint and detector checkpoint")
+
+    pipe_ids_raw = ckpt.get("pipe_ids_in_order", None)
+    if pipe_ids_raw is None or len(pipe_ids_raw) == 0:
+        raise ValueError("detector checkpoint missing non-empty pipe_ids_in_order; cannot map pipe logits safely")
+    pipe_ids = [str(x) for x in pipe_ids_raw]
+    inp_pipe_ids = set(load_pipe_ids_from_inp(inp_path))
+    missing_pipe_ids = [pid for pid in pipe_ids if pid not in inp_pipe_ids]
+    if missing_pipe_ids:
+        raise ValueError(f"detector pipe_ids_in_order contains pipes not found in INP [PIPES]: {missing_pipe_ids[:10]}")
 
     def cfg(name: str, default: Any) -> Any:
         return ckpt_args.get(name, getattr(args, name, default))
 
     detector = LeakDetector(
         inp_path=str(inp_path),
-        sensor_node_ids=[str(x) for x in sensor_ids],
+        sensor_node_ids=ckpt_sensor_ids,
         pipe_ids_in_order=pipe_ids,
         sensor_hidden=int(cfg("dt_sensor_hidden", 128)),
         pipe_hidden=int(cfg("dt_pipe_hidden", 128)),
@@ -428,63 +449,43 @@ def find_tensor_by_keys(out: Any, keys: Sequence[str]) -> Optional[torch.Tensor]
     return None
 
 
-def extract_pipe_logits(out: Any, *, num_pipes: int, noleak_position: str = "last") -> torch.Tensor:
-    keys = ("pipe_logits", "loc_logits", "pipe_scores")
-    logits = find_tensor_by_keys(out, keys)
-    if logits is None:
-        if torch.is_tensor(out):
-            logits = out
-        else:
-            raise KeyError(f"Cannot find pipe logits in detector output. Tried keys={keys}; got type={type(out)}")
-    if logits.dim() > 2:
-        logits = logits.reshape(logits.shape[0], -1)
+def extract_pipe_logits(out: Any, *, num_pipes: int) -> torch.Tensor:
+    if not isinstance(out, dict) or "pipe_logits" not in out or not torch.is_tensor(out["pipe_logits"]):
+        raise KeyError("detector output must contain tensor key 'pipe_logits'")
+    logits = out["pipe_logits"].detach()
     if logits.dim() != 2:
-        raise ValueError(f"pipe logits must have shape (B,P), got {tuple(logits.shape)}")
-    if int(logits.shape[1]) == int(num_pipes):
-        return logits
-    if int(logits.shape[1]) == int(num_pipes) + 1:
-        pos = str(noleak_position).lower()
-        if pos == "first":
-            return logits[:, 1:]
-        if pos == "last":
-            return logits[:, :int(num_pipes)]
-    raise ValueError(f"pipe logits width={logits.shape[1]} does not match num_pipes={num_pipes} or P+1")
+        raise ValueError(f"pipe_logits must have shape (B,P), got {tuple(logits.shape)}")
+    if int(logits.shape[1]) != int(num_pipes):
+        raise ValueError(f"pipe_logits width={logits.shape[1]} does not match num_pipes={num_pipes}")
+    return logits
 
 
-def extract_det_prob(out: Any) -> float:
-    det_logit = None
-    if isinstance(out, dict):
-        det_logit = out.get("det_logit", out.get("event_logit", None))
-    if det_logit is None or not torch.is_tensor(det_logit):
-        return float("nan")
-    return float(torch.sigmoid(det_logit.detach().view(-1)[0]).item())
+def extract_det_logits(out: Any) -> torch.Tensor:
+    if not isinstance(out, dict) or "det_logit" not in out or not torch.is_tensor(out["det_logit"]):
+        raise KeyError("detector output must contain tensor key 'det_logit'")
+    det_logit = out["det_logit"].detach()
+    if det_logit.dim() == 2 and int(det_logit.shape[1]) == 1:
+        det_logit = det_logit[:, 0]
+    elif det_logit.dim() != 1:
+        raise ValueError(f"det_logit must have shape (B,) or (B,1), got {tuple(det_logit.shape)}")
+    return det_logit
 
 
-def extract_severity_values(
-    out: Any,
-    pipe_probs: torch.Tensor,
-    *,
-    severity_scale: float,
-    severity_output_mode: str,
-) -> np.ndarray:
-    keys = ("severity_pred", "severity", "flow_pred", "q_pred", "leak_flow_pred", "severity_logits")
-    sev = find_tensor_by_keys(out, keys)
-    if sev is None:
-        raise KeyError(f"Cannot find severity prediction in detector output. Tried keys={keys}")
-    sev = sev.detach()
-    if sev.dim() == 1:
-        pass
-    elif sev.dim() == 2 and sev.shape[1] == 1:
+def extract_severity_values(out: Any, *, severity_scale: float, severity_output_mode: str) -> torch.Tensor:
+    if not isinstance(out, dict) or "severity_pred" not in out or not torch.is_tensor(out["severity_pred"]):
+        raise KeyError("detector output must contain tensor key 'severity_pred'")
+    sev = out["severity_pred"].detach()
+    if sev.dim() == 2 and int(sev.shape[1]) == 1:
         sev = sev[:, 0]
-    elif sev.dim() == 2 and sev.shape[1] == pipe_probs.shape[1]:
-        sev = (sev * pipe_probs.detach()).sum(dim=1)
-    else:
-        raise ValueError(f"Unsupported severity shape {tuple(sev.shape)}")
-    vals = sev.detach().cpu().numpy().astype(np.float64)
-    if str(severity_output_mode).lower() == "normalized":
-        vals = np.clip(vals, 0.0, 1.0) * float(severity_scale)
-    elif str(severity_output_mode).lower() == "m3h":
-        vals = np.maximum(vals, 0.0)
+    elif sev.dim() != 1:
+        raise ValueError(f"severity_pred must have shape (B,) or (B,1), got {tuple(sev.shape)}")
+
+    vals = sev.to(dtype=torch.float64)
+    mode = str(severity_output_mode).lower()
+    if mode == "normalized":
+        vals = torch.clamp(vals, 0.0, 1.0) * float(severity_scale)
+    elif mode == "m3h":
+        vals = torch.clamp(vals, min=0.0)
     else:
         raise ValueError("severity_output_mode must be normalized or m3h")
     return vals
@@ -520,8 +521,10 @@ def build_predictor_outputs_from_segment(
     y_hat = predictor(x, tfeat, return_dict=False)
     if isinstance(y_hat, dict):
         y_hat = y_hat["pred"]
-    if y_hat.dim() == 3:
-        y_hat = y_hat[:, -1, :]
+    if y_hat.dim() != 2:
+        raise ValueError(f"Predictor output must have shape (B,N), got {tuple(y_hat.shape)}")
+    if int(y_hat.shape[1]) != int(n_sensor):
+        raise ValueError(f"Predictor output sensor dimension mismatch: got {y_hat.shape[1]}, expected {n_sensor}")
     pred = y_hat.view(int(l_det), bsz, n_sensor).transpose(0, 1).contiguous()
     return pred.squeeze(0) if squeeze_back else pred
 
@@ -541,8 +544,7 @@ def run_detector_at_index(
     device: torch.device,
     severity_scale: float,
     severity_output_mode: str,
-    noleak_position: str,
-    topk_for_debug: int = 20,
+    topk_for_debug: int = 30,
 ) -> Dict[str, Any]:
     seg_len = int(l_pred) + int(l_det)
     if int(t_idx) < seg_len - 1:
@@ -559,24 +561,29 @@ def run_detector_at_index(
     else:
         inputs = {"residual": residual.to(device), "tfeat": tfeat.to(device)}
     out = detector.forward(**inputs)
-    logits = extract_pipe_logits(out, num_pipes=len(pipe_ids_in_order), noleak_position=noleak_position)
-    probs = torch.softmax(logits.detach(), dim=1)
-    det_prob = extract_det_prob(out)
-    if not np.isfinite(det_prob):
-        # Fallback only for unusual detector checkpoints without an event head.
-        det_prob = float(probs.max(dim=1).values[0].item())
-    sev_vals = extract_severity_values(out, probs, severity_scale=float(severity_scale), severity_output_mode=str(severity_output_mode))
-    probs_np = probs[0].detach().cpu().numpy().astype(np.float64)
-    order = np.argsort(-probs_np)
+    pipe_logits = extract_pipe_logits(out, num_pipes=len(pipe_ids_in_order))
+    det_logits = extract_det_logits(out)
+    sev_vals = extract_severity_values(out, severity_scale=float(severity_scale), severity_output_mode=str(severity_output_mode))
+    if int(pipe_logits.shape[0]) != 1 or int(det_logits.shape[0]) != 1 or int(sev_vals.shape[0]) != 1:
+        raise ValueError(
+            f"run_detector_at_index expects a single-sample batch, got "
+            f"pipe_logits={tuple(pipe_logits.shape)}, det_logit={tuple(det_logits.shape)}, severity={tuple(sev_vals.shape)}"
+        )
+    pipe_probs = torch.softmax(pipe_logits.detach(), dim=1)
+    pipe_probs = pipe_probs[0].detach().cpu().numpy().astype(np.float64)
+    det_prob = float(torch.sigmoid(det_logits[0]).item())
+    sev_val = float(sev_vals[0].item())
+
+    order = np.argsort(-pipe_probs)
     top_n = min(int(topk_for_debug), len(pipe_ids_in_order))
     top_pipes = [str(pipe_ids_in_order[int(i)]) for i in order[:top_n]]
-    top_probs = [float(probs_np[int(i)]) for i in order[:top_n]]
+    top_probs = [float(pipe_probs[int(i)]) for i in order[:top_n]]
     return {
         "t_idx": int(t_idx),
         "window_end_time": str(pd.Timestamp(timestamps[int(t_idx)])),
+        "pipe_probs": pipe_probs,
         "det_prob": float(det_prob),
-        "pipe_probs": probs_np,
-        "severity_m3h": float(sev_vals[0]),
+        "severity_m3h": float(sev_val),
         "top1_pipe": top_pipes[0] if top_pipes else "",
         "top_pipes": top_pipes,
         "top_probs": top_probs,
@@ -600,7 +607,6 @@ def collect_detector_windows(
     device: torch.device,
     severity_scale: float,
     severity_output_mode: str,
-    noleak_position: str,
     topk_for_debug: int,
 ) -> List[Dict[str, Any]]:
     seg_len = int(l_pred) + int(l_det)
@@ -627,7 +633,6 @@ def collect_detector_windows(
             device=device,
             severity_scale=float(severity_scale),
             severity_output_mode=str(severity_output_mode),
-            noleak_position=str(noleak_position),
             topk_for_debug=int(topk_for_debug),
         ))
     return out
@@ -763,7 +768,7 @@ def build_train_predictor_cmd(
     ]
 
 
-def build_inc_leak_generation_cmd(*, args: argparse.Namespace, state_json: Path, detector_data_dir: Path) -> List[str]:
+def build_inc_leak_generation_cmd(*, args: argparse.Namespace, state_json: Path, detector_data_dir: Path, seed: int) -> List[str]:
     script = resolve_script_path("inc_leak_generation")
     return [
         sys.executable, "-u", str(script),
@@ -776,7 +781,7 @@ def build_inc_leak_generation_cmd(*, args: argparse.Namespace, state_json: Path,
         "--post_list", "24h",
         "--num_workers", "24",
         "--groups_per_shard", "1024",
-        "--seed", "42",
+        "--seed", str(int(seed)),
         "--quiet",
     ]
 
@@ -788,6 +793,7 @@ def build_train_detector_main_cmd(
     predictor_ckpt: Path,
     init_detector_ckpt: Path,
     detector_out_dir: Path,
+    seed: int,
 ) -> List[str]:
     script = resolve_script_path("train_detector")
     return [
@@ -809,7 +815,7 @@ def build_train_detector_main_cmd(
         "--out_dir", str(detector_out_dir),
         "--epochs", "5",
         "--lr", "5e-5",
-        "--seed", "42",
+        "--seed", str(int(seed)),
         "--quiet",
     ]
 
@@ -821,6 +827,7 @@ def build_train_detector_severity_cmd(
     predictor_ckpt: Path,
     init_detector_ckpt: Path,
     detector_out_dir: Path,
+    seed: int,
 ) -> List[str]:
     script = resolve_script_path("train_detector")
     return [
@@ -846,7 +853,7 @@ def build_train_detector_severity_cmd(
         "--select_metric", "severity_mae_m3h",
         "--epochs", "10",
         "--lr", "5e-5",
-        "--seed", "42",
+        "--seed", str(int(seed)),
         "--quiet",
     ]
 
@@ -887,6 +894,7 @@ def adapt_after_event(
     updated_predictor_src = predictor_out_dir / f"best_{predictor_suffix}.pt"
     updated_predictor_ckpt = copy_file(updated_predictor_src, checkpoints_dir / f"predictor_{state_idx:03d}.pt")
     append_jsonl(run_log_path, {"time": now(), "type": "adapt", "state_idx": state_idx, "step": "train_predictor", "ckpt": str(updated_predictor_ckpt)})
+    remove_dir(predictor_data_dir, keep=bool(args.keep_adaptation_data), quiet=bool(args.quiet))
 
     if not bool(args.adapt_detector):
         commands_path = event_dir / "commands.json"
@@ -895,7 +903,7 @@ def adapt_after_event(
 
     # 3) Detector data generation.
     detector_data_dir = event_dir / "detector_data"
-    cmd = build_inc_leak_generation_cmd(args=args, state_json=state_json, detector_data_dir=detector_data_dir)
+    cmd = build_inc_leak_generation_cmd(args=args, state_json=state_json, detector_data_dir=detector_data_dir, seed=dataset_seed)
     commands.append(run_command(cmd, log_dir=logs_dir, name="03_inc_leak_generation", quiet=bool(args.quiet)))
     append_jsonl(run_log_path, {"time": now(), "type": "adapt", "state_idx": state_idx, "step": "inc_leak_generation", "dir": str(detector_data_dir)})
 
@@ -907,6 +915,7 @@ def adapt_after_event(
         predictor_ckpt=updated_predictor_ckpt,
         init_detector_ckpt=current_detector_ckpt,
         detector_out_dir=detector_out_dir,
+        seed=dataset_seed,
     )
     commands.append(run_command(cmd, log_dir=logs_dir, name="04_train_detector", quiet=bool(args.quiet)))
     updated_detector_src = detector_out_dir / "best_predictor.ckpt"
@@ -920,12 +929,14 @@ def adapt_after_event(
             predictor_ckpt=updated_predictor_ckpt,
             init_detector_ckpt=updated_detector_src,
             detector_out_dir=detector_sev_dir,
+            seed=dataset_seed,
         )
         commands.append(run_command(cmd, log_dir=logs_dir, name="05_train_detector_severity", quiet=bool(args.quiet)))
         updated_detector_src = detector_sev_dir / "best_predictor.ckpt"
 
     updated_detector_ckpt = copy_file(updated_detector_src, checkpoints_dir / f"detector_{state_idx:03d}.ckpt")
     append_jsonl(run_log_path, {"time": now(), "type": "adapt", "state_idx": state_idx, "step": "train_detector", "ckpt": str(updated_detector_ckpt)})
+    remove_dir(detector_data_dir, keep=bool(args.keep_adaptation_data), quiet=bool(args.quiet))
     commands_path = event_dir / "commands.json"
     save_json(commands_path, {"commands": commands})
     return updated_predictor_ckpt, updated_detector_ckpt, commands
@@ -1153,18 +1164,18 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--aggregation_stride", type=int, default=1)
     ap.add_argument("--max_aggregation_windows", type=int, default=32)
     ap.add_argument("--cooldown_duration", type=str, default="6h")
-    ap.add_argument("--topk", type=int, default=20)
+    ap.add_argument("--topk", type=int, default=30)
     ap.add_argument("--max_events", type=int, default=0, help="<=0 means no explicit limit")
 
     # Detector output interpretation.
     ap.add_argument("--severity_scale", type=float, default=32.0)
     ap.add_argument("--severity_output_mode", type=str, default="normalized", choices=["normalized", "m3h"])
     ap.add_argument("--severity_aggregation", type=str, default="median", choices=["median", "mean"])
-    ap.add_argument("--noleak_position", type=str, default="last", choices=["first", "last"])
 
     # Adaptation control.
     ap.add_argument("--adapt_detector", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--adapt_detector_severity", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--keep_adaptation_data", action="store_true", default=False, help="keep generated predictor/detector adaptation datasets for debugging")
 
     # Event-level evaluation.
     ap.add_argument("--event_match_radius_m", type=float, default=300.0)
@@ -1241,29 +1252,19 @@ def main() -> None:
     if len(timestamps) == 0:
         raise ValueError("empty sensors.csv")
 
-    fallback_pipe_ids = load_pipe_ids_from_inp(args.inp_path)
-    distance_oracle = PipeDistanceOracle(args.inp_path, fallback_pipe_ids)
-
     def load_current_models() -> Tuple[nn.Module, LeakDetector, List[str], np.ndarray, np.ndarray, List[str]]:
         predictor, _pckpt, sensor_ids, std_mean, std_std = load_predictor(current_predictor_ckpt, device)
         missing = [s for s in sensor_ids if s not in observed_df.columns]
         if missing:
             raise ValueError(f"sensors.csv missing predictor sensors: {missing[:10]}")
-        detector, _dckpt, pipe_ids = load_detector(
-            current_detector_ckpt,
-            inp_path=args.inp_path,
-            sensor_ids=sensor_ids,
-            fallback_pipe_ids=fallback_pipe_ids,
-            device=device,
-            args=args,
-        )
+        detector, _dckpt, pipe_ids = load_detector(current_detector_ckpt, args.inp_path, sensor_ids=sensor_ids, device=device, args=args)
         return predictor, detector, sensor_ids, std_mean, std_std, pipe_ids
 
     predictor, detector, sensor_ids, std_mean, std_std, pipe_ids_in_order = load_current_models()
-    if pipe_ids_in_order != fallback_pipe_ids:
-        # Rebuild distance oracle if detector class order includes a subset/custom order.
-        distance_oracle = PipeDistanceOracle(args.inp_path, pipe_ids_in_order)
-    obs_phys = observed_df.loc[:, sensor_ids].to_numpy(dtype=np.float32)
+    expected_sensor_ids = list(sensor_ids)
+    expected_pipe_ids = list(pipe_ids_in_order)
+    distance_oracle = PipeDistanceOracle(args.inp_path, pipe_ids_in_order)
+    obs_phys = observed_df.loc[:, expected_sensor_ids].to_numpy(dtype=np.float32)
     time_feat = make_time_features(timestamps).astype(np.float32)
 
     def rebuild_standardized(mean: np.ndarray, std: np.ndarray) -> np.ndarray:
@@ -1292,8 +1293,7 @@ def main() -> None:
             device=device,
             severity_scale=float(args.severity_scale),
             severity_output_mode=str(args.severity_output_mode),
-            noleak_position=str(args.noleak_position),
-            topk_for_debug=max(int(args.topk), 20),
+            topk_for_debug=max(int(args.topk), 30),
         )
         trigger_buffer.append(res)
         append_jsonl(run_log_path, {
@@ -1333,8 +1333,7 @@ def main() -> None:
                 device=device,
                 severity_scale=float(args.severity_scale),
                 severity_output_mode=str(args.severity_output_mode),
-                noleak_position=str(args.noleak_position),
-                topk_for_debug=max(int(args.topk), 20),
+                topk_for_debug=max(int(args.topk), 30),
             )
             if not windows:
                 append_jsonl(run_log_path, {"time": now(), "type": "trigger_skipped", "reason": "no_aggregation_windows", "event_datetime": str(event_datetime)})
@@ -1416,9 +1415,12 @@ def main() -> None:
                     print(f"{now()} max_events reached: {args.max_events}")
                 break
 
-            # Reload updated models and standardizer.
+            # Reload updated models and standardizer. Sensor / pipe order must stay stable.
             predictor, detector, sensor_ids, std_mean, std_std, pipe_ids_in_order = load_current_models()
-            obs_phys = observed_df.loc[:, sensor_ids].to_numpy(dtype=np.float32)
+            if list(sensor_ids) != expected_sensor_ids:
+                raise ValueError("updated predictor sensor_ids differ from the initial predictor sensor_ids")
+            if list(pipe_ids_in_order) != expected_pipe_ids:
+                raise ValueError("updated detector pipe_ids_in_order differ from the initial detector pipe_ids_in_order")
             obs_std = rebuild_standardized(std_mean, std_std)
 
             # Cooldown and continue.

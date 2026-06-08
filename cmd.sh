@@ -29,19 +29,12 @@
 #   --seed 42
 
 
-# python -u scripts/train_detector.py \
-#   --data_root data/simulate/L-TOWN-A/leakage/single_sc36 \
-#   --predictor_ckpt results/L-TOWN-A/predictor_normal.pt \
-#   --init_detector_ckpt results/L-TOWN-A/detector_normal.ckpt \
-#   --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
-#   --out_dir results/Tmp \
-#   --residual_sources predictor --precompute_predictor --severity_calibrate \
-#   --train_scene_count 24 --val_scene_count 6 --test_scene_count 6 --leak_samples_per_scene 60 --noleak_samples_per_scene 0 \
-#   --lr 5e-5 \
-#   --det_weight 0.0 --loc_weight 0.0 --severity_weight 1.0 \
-#   --eval_stride 8 --test_stride 8 \
-#   --select_metric severity_mae_m3h \
-#   --epochs 10 --seed 42 --log_every 500
+# python -u src/data_gen/pipeline_generation.py \
+#   --config configs/sim_LTA.yaml \
+#   --output_dir data/simulate/L-TOWN-A/pipeline/l3_i1d \
+#   --seed 101 --num_leaks 3 --event_interval 1d \
+#   --pipe_sampling_mode random
+
 
 
 # python -u scripts/train_lightweight_predictor.py \
@@ -60,6 +53,19 @@
 #   --det_weight 1.0 --loc_weight 1.0 --severity_weight 0.5 \
 #   --eval_stride 8 --test_stride 8 \
 #   --select_metric success_at_300 \
+#   --epochs 10 --seed 42 --log_every 500
+# python -u scripts/train_detector.py \
+#   --data_root data/simulate/L-TOWN-A/leakage/single_sc36 \
+#   --predictor_ckpt results/L-TOWN-A/predictor_normal.pt \
+#   --init_detector_ckpt results/L-TOWN-A/detector_normal.ckpt \
+#   --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+#   --out_dir results/Tmp \
+#   --residual_sources predictor --precompute_predictor --severity_calibrate \
+#   --train_scene_count 24 --val_scene_count 6 --test_scene_count 6 --leak_samples_per_scene 60 --noleak_samples_per_scene 0 \
+#   --lr 5e-5 \
+#   --det_weight 0.0 --loc_weight 0.0 --severity_weight 1.0 \
+#   --eval_stride 8 --test_stride 8 \
+#   --select_metric severity_mae_m3h \
 #   --epochs 10 --seed 42 --log_every 500
 
 
@@ -93,8 +99,14 @@
 #   --select_metric success_at_300 \
 #   --epochs 5 --lr 5e-5 --seed 42 --log_every 100
 
-python -u src/data_gen/pipeline_generation.py \
+
+python -u scripts/run_pipeline.py \
+  --scenario_dir data/simulate/L-TOWN-A/pipeline/l1_i1d \
   --config configs/sim_LTA.yaml \
-  --output_dir data/simulate/L-TOWN-A/pipeline/l3_i1d \
-  --seed 101 --num_leaks 3 --event_interval 1d \
-  --pipe_sampling_mode random
+  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --run_dir results/Pipeline/l1_i1d \
+  --init_predictor_ckpt results/L-TOWN-A/predictor_normal.pt \
+  --init_detector_ckpt results/L-TOWN-A/detector_normal.ckpt \
+  --trigger_window_count 6 --trigger_min_hits 4 --event_aggregation_duration 60min --cooldown_duration 5h \
+  --topk 30 --no-adapt_detector \
+  --seed 42
