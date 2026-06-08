@@ -93,20 +93,8 @@
 #   --select_metric success_at_300 \
 #   --epochs 5 --lr 5e-5 --seed 42 --log_every 100
 
-
-python -u tests/calibration_sanity_check.py \
-  --data_root data/simulate/L-TOWN-A/leakage/single_sc36 \
+python -u src/data_gen/pipeline_generation.py \
   --config configs/sim_LTA.yaml \
-  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
-  --out_dir results/Tmp/calibration_check \
-  --calibrate_script scripts/calibrate_known_state.py \
-  --modes detector_event \
-  --scene_index 50 --max_detector_windows 32 \
-  --predictor_ckpt results/L-TOWN-A/predictor_normal.pt \
-  --detector_ckpt results/L-TOWN-A/detector_normal.ckpt \
-  --severity_output_mode normalized --severity_scale 32 \
-  --topk 30 \
-  --probe_pre 1h --calib_window_mode duration --calib_offset 15min --calib_duration 2h --rolling_steps 3 \
-  --sim_noise_mode config_noise \
-  --diameter_scale_min 0.5 --diameter_scale_max 1.5 \
-  --num_diameter_grid 30 --selection_tie_rel_tol 0.05
+  --output_dir data/simulate/L-TOWN-A/pipeline/l3_i1d \
+  --seed 101 --num_leaks 3 --event_interval 1d \
+  --pipe_sampling_mode random

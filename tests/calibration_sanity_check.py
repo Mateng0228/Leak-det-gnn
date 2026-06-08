@@ -23,6 +23,7 @@ through subprocess, and summarizes the calibration result.
 from __future__ import annotations
 
 import argparse
+import heapq
 import json
 import math
 import os
@@ -94,6 +95,18 @@ def safe_float(x: Any, default: float = float("nan")) -> float:
         return float(x)
     except Exception:
         return float(default)
+
+
+def parse_float_list(s: str | Sequence[float]) -> List[float]:
+    if isinstance(s, str):
+        parts = [x.strip() for x in s.replace(";", ",").replace(" ", ",").split(",") if x.strip()]
+        vals = [float(x) for x in parts]
+    else:
+        vals = [float(x) for x in s]
+    vals = [v for v in vals if np.isfinite(v) and v >= 0.0]
+    if not vals:
+        raise ValueError("success_radii_m must contain at least one non-negative value")
+    return sorted(set(vals))
 
 
 def load_json(path: str | Path) -> Dict[str, Any]:
@@ -310,6 +323,102 @@ def load_pipe_ids_from_inp(inp_path: str | Path) -> List[str]:
     if not pipe_ids:
         raise ValueError(f"No pipe ids found in [PIPES] section: {inp_path}")
     return pipe_ids
+
+
+def _parse_epanet_links_with_length(inp_path: str | Path, eps: float = 0.1) -> Dict[str, Tuple[str, str, float]]:
+    links: Dict[str, Tuple[str, str, float]] = {}
+    current_section: Optional[str] = None
+    with Path(inp_path).open("r", encoding="utf-8", errors="ignore") as f:
+        for raw in f:
+            line = raw.split(";", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                current_section = line[1:-1].strip().upper()
+                continue
+            toks = line.split()
+            if current_section == "PIPES" and len(toks) >= 4:
+                try:
+                    length = float(toks[3])
+                except Exception:
+                    length = 1.0
+                links[str(toks[0])] = (str(toks[1]), str(toks[2]), float(length))
+            elif current_section in {"PUMPS", "VALVES"} and len(toks) >= 3:
+                links[str(toks[0])] = (str(toks[1]), str(toks[2]), float(eps))
+    return links
+
+
+def _dijkstra(adj: List[List[Tuple[int, float]]], start: int) -> np.ndarray:
+    n = len(adj)
+    dist = np.full(n, np.inf, dtype=np.float64)
+    dist[start] = 0.0
+    pq: List[Tuple[float, int]] = [(0.0, int(start))]
+    while pq:
+        d, u = heapq.heappop(pq)
+        if d > dist[u]:
+            continue
+        for v, w in adj[u]:
+            nd = d + float(w)
+            if nd < dist[v]:
+                dist[v] = nd
+                heapq.heappush(pq, (float(nd), int(v)))
+    return dist.astype(np.float32, copy=False)
+
+
+class PipeDistanceOracle:
+    """Pipe-to-pipe distance helper using the same midpoint approximation as DetectorEvaluator."""
+
+    def __init__(self, inp_path: str | Path, pipe_ids_in_order: Sequence[str], eps: float = 0.1) -> None:
+        self.inp_path = str(inp_path)
+        self.pipe_ids_in_order = [str(x) for x in pipe_ids_in_order]
+        self.pipe_to_idx = {pid: i for i, pid in enumerate(self.pipe_ids_in_order)}
+        links_all = _parse_epanet_links_with_length(inp_path, eps=float(eps))
+        if not links_all:
+            raise ValueError("No links parsed from inp; cannot compute distance metrics")
+        node_set = set()
+        for n1, n2, _length in links_all.values():
+            node_set.add(n1)
+            node_set.add(n2)
+        self.node_names = sorted(node_set)
+        self.node_to_idx = {n: i for i, n in enumerate(self.node_names)}
+        self.node_adj: List[List[Tuple[int, float]]] = [[] for _ in range(len(self.node_names))]
+        for _lid, (n1, n2, length) in links_all.items():
+            u = self.node_to_idx[n1]
+            v = self.node_to_idx[n2]
+            w = float(length) if np.isfinite(float(length)) else 1.0
+            self.node_adj[u].append((v, w))
+            self.node_adj[v].append((u, w))
+        self.pipe_ends = np.zeros((len(self.pipe_ids_in_order), 2), dtype=np.int32)
+        self.pipe_len = np.zeros((len(self.pipe_ids_in_order),), dtype=np.float32)
+        for i, pid in enumerate(self.pipe_ids_in_order):
+            if pid not in links_all:
+                raise ValueError(f"pipe_id {pid!r} not found in inp links")
+            n1, n2, length = links_all[pid]
+            self.pipe_ends[i, 0] = self.node_to_idx[n1]
+            self.pipe_ends[i, 1] = self.node_to_idx[n2]
+            self.pipe_len[i] = float(length) if np.isfinite(float(length)) else 1.0
+        self.node_dist_cache: Dict[int, np.ndarray] = {}
+
+    def _node_dists(self, start: int) -> np.ndarray:
+        start = int(start)
+        if start not in self.node_dist_cache:
+            self.node_dist_cache[start] = _dijkstra(self.node_adj, start)
+        return self.node_dist_cache[start]
+
+    def pipe_distance_by_id(self, pipe_a: str, pipe_b: str) -> float:
+        if str(pipe_a) not in self.pipe_to_idx or str(pipe_b) not in self.pipe_to_idx:
+            return float("nan")
+        return self.pipe_distance(self.pipe_to_idx[str(pipe_a)], self.pipe_to_idx[str(pipe_b)])
+
+    def pipe_distance(self, p: int, q: int) -> float:
+        if int(p) == int(q):
+            return 0.0
+        up, vp = int(self.pipe_ends[p, 0]), int(self.pipe_ends[p, 1])
+        uq, vq = int(self.pipe_ends[q, 0]), int(self.pipe_ends[q, 1])
+        d_up = self._node_dists(up)
+        d_vp = self._node_dists(vp)
+        dmin = min(float(d_up[uq]), float(d_up[vq]), float(d_vp[uq]), float(d_vp[vq]))
+        return float(dmin + 0.5 * float(self.pipe_len[p]) + 0.5 * float(self.pipe_len[q]))
 
 
 def load_detector(
@@ -723,6 +832,7 @@ def run_calibration_subprocess(
         "--ramp_update_minutes", str(args.ramp_update_minutes),
         "--ramp_shape", str(args.ramp_shape),
         "--warmup_days", str(args.warmup_days),
+        "--num_workers", str(args.num_workers),
     ]
     if args.state_json:
         cmd.extend(["--state_json", str(args.state_json)])
@@ -752,6 +862,8 @@ def summarize_calibration_result(
     calib_window_start: pd.Timestamp,
     calib_window_end: pd.Timestamp,
     returncode: int,
+    distance_oracle: Optional[PipeDistanceOracle],
+    success_radii_m: Sequence[float],
 ) -> Dict[str, Any]:
     true_pipe = str(row["pipe_id"])
     true_d = safe_float(row.get("leak_diameter_m"), default=float("nan"))
@@ -792,6 +904,13 @@ def summarize_calibration_result(
         if selected_row.empty and len(cand_df) > 0:
             selected_row = cand_df.sort_values("candidate_abs_rmse").head(1)
         sr = selected_row.iloc[0].to_dict() if not selected_row.empty else {}
+        selected_distance_m = float("nan")
+        if distance_oracle is not None and selected_pipe:
+            selected_distance_m = distance_oracle.pipe_distance_by_id(true_pipe, selected_pipe)
+        distance_metrics = {"selected_distance_m": selected_distance_m}
+        for radius in success_radii_m:
+            key = f"calibration_success_at_{int(radius)}" if float(radius).is_integer() else f"calibration_success_at_{str(radius).replace('.', 'p')}"
+            distance_metrics[key] = bool(np.isfinite(selected_distance_m) and selected_distance_m <= float(radius))
         summary.update({
             "calibration_ok": True,
             "selected_pipe_id": selected_pipe,
@@ -807,11 +926,111 @@ def summarize_calibration_result(
             "abs_rmse_improvement": safe_float(sr.get("abs_rmse_improvement"), default=float("nan")),
             "drop_cos": safe_float(sr.get("drop_cos"), default=float("nan")),
             "norm_ratio": safe_float(sr.get("norm_ratio"), default=float("nan")),
+            **distance_metrics,
             "selection_reason": str(cal.get("selection_reason", "")),
         })
     except Exception as e:
         summary.update({"calibration_parse_error": repr(e)})
     return summary
+
+
+# -----------------------------------------------------------------------------
+# Aggregate metrics
+# -----------------------------------------------------------------------------
+
+
+def _mean_bool(series: pd.Series) -> float:
+    if len(series) == 0:
+        return float("nan")
+    return float(series.astype(bool).mean())
+
+
+def _safe_series_numeric(df: pd.DataFrame, col: str) -> pd.Series:
+    if col not in df.columns:
+        return pd.Series(dtype=float)
+    return pd.to_numeric(df[col], errors="coerce")
+
+
+def aggregate_summary_metrics(summary_df: pd.DataFrame, success_radii_m: Sequence[float]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    if summary_df.empty or "mode" not in summary_df.columns:
+        return out
+    for mode, sub in summary_df.groupby("mode"):
+        ok = sub[sub["calibration_ok"].astype(bool)] if "calibration_ok" in sub.columns else sub
+        metrics: Dict[str, Any] = {
+            "n_total": int(len(sub)),
+            "n_ok": int(len(ok)),
+        }
+        if len(ok) == 0:
+            out[str(mode)] = metrics
+            continue
+
+        ranks = _safe_series_numeric(ok, "event_true_pipe_rank")
+        metrics["detector_top1_acc"] = float((ranks == 1).mean()) if len(ranks) else float("nan")
+        for k in (5, 10, 20):
+            metrics[f"detector_top{k}_hit"] = float((ranks <= k).fillna(False).mean()) if len(ranks) else float("nan")
+
+        if "pipe_exact_match" in ok.columns:
+            exact = ok["pipe_exact_match"].astype(bool)
+            metrics["calibration_exact_acc"] = float(exact.mean())
+        else:
+            exact = pd.Series([False] * len(ok), index=ok.index)
+            metrics["calibration_exact_acc"] = float("nan")
+
+        dist = _safe_series_numeric(ok, "selected_distance_m")
+        metrics["calibration_ATD"] = float(dist.mean()) if len(dist.dropna()) else float("nan")
+        for radius in success_radii_m:
+            col = f"calibration_success_at_{int(radius)}" if float(radius).is_integer() else f"calibration_success_at_{str(radius).replace('.', 'p')}"
+            if col in ok.columns:
+                metrics[col] = _mean_bool(ok[col])
+            else:
+                metrics[col] = float((dist <= float(radius)).fillna(False).mean()) if len(dist) else float("nan")
+
+        cal_rank = _safe_series_numeric(ok, "true_pipe_calibration_rank_by_rmse")
+        promote_mask = (ranks > 1) & (cal_rank == 1)
+        promote_denom = int((ranks > 1).fillna(False).sum())
+        metrics["calibration_promote_true_to_rank1_rate"] = float(promote_mask.fillna(False).mean())
+        metrics["calibration_promote_true_to_rank1_given_not_top1"] = float(promote_mask.sum() / promote_denom) if promote_denom > 0 else float("nan")
+
+        hurt_mask = (ranks == 1) & (~exact)
+        hurt_denom = int((ranks == 1).fillna(False).sum())
+        metrics["calibration_hurt_detector_top1_rate"] = float(hurt_mask.fillna(False).mean())
+        metrics["calibration_hurt_detector_top1_given_top1_correct"] = float(hurt_mask.sum() / hurt_denom) if hurt_denom > 0 else float("nan")
+
+        diam_rel = _safe_series_numeric(ok, "diameter_rel_error").dropna()
+        metrics["diameter_rel_error_mean"] = float(diam_rel.mean()) if len(diam_rel) else float("nan")
+        metrics["diameter_rel_error_median"] = float(diam_rel.median()) if len(diam_rel) else float("nan")
+        metrics["diameter_rel_error_p90"] = float(diam_rel.quantile(0.9)) if len(diam_rel) else float("nan")
+        out[str(mode)] = metrics
+    return out
+
+
+def print_aggregate_metrics(aggregates: Dict[str, Any], success_radii_m: Sequence[float]) -> None:
+    if not aggregates:
+        return
+    print("[METRICS]")
+    for mode, m in aggregates.items():
+        parts = [
+            f"{mode}:",
+            f"n={m.get('n_ok', 0)}/{m.get('n_total', 0)}",
+            f"det@1={m.get('detector_top1_acc', float('nan')):.4f}",
+            f"det@5={m.get('detector_top5_hit', float('nan')):.4f}",
+            f"det@10={m.get('detector_top10_hit', float('nan')):.4f}",
+            f"det@20={m.get('detector_top20_hit', float('nan')):.4f}",
+            f"calib_exact={m.get('calibration_exact_acc', float('nan')):.4f}",
+            f"ATD={m.get('calibration_ATD', float('nan')):.2f}",
+        ]
+        for radius in success_radii_m:
+            col = f"calibration_success_at_{int(radius)}" if float(radius).is_integer() else f"calibration_success_at_{str(radius).replace('.', 'p')}"
+            parts.append(f"succ@{int(radius) if float(radius).is_integer() else radius:g}={m.get(col, float('nan')):.4f}")
+        parts.extend([
+            f"promote={m.get('calibration_promote_true_to_rank1_given_not_top1', float('nan')):.4f}",
+            f"hurt={m.get('calibration_hurt_detector_top1_given_top1_correct', float('nan')):.4f}",
+            f"diam_rel_mean={m.get('diameter_rel_error_mean', float('nan')):.4f}",
+            f"diam_rel_med={m.get('diameter_rel_error_median', float('nan')):.4f}",
+            f"diam_rel_p90={m.get('diameter_rel_error_p90', float('nan')):.4f}",
+        ])
+        print("  " + " ".join(parts))
 
 
 # -----------------------------------------------------------------------------
@@ -846,6 +1065,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--detector_ckpt", type=str, default=None, help="required for detector_event")
     ap.add_argument("--detector_residual_source", type=str, default="predictor", choices=["predictor", "oracle"])
     ap.add_argument("--topk", type=int, default=20)
+    ap.add_argument("--success_radii_m", type=str, default="50,100,300", help="comma-separated pipe-distance radii for calibration success metrics")
     ap.add_argument("--detector_window_stride", type=int, default=1)
     ap.add_argument("--max_detector_windows", type=int, default=32, help="uniformly subsample detector windows; <=0 uses all")
     ap.add_argument("--severity_scale", type=float, default=32.0)
@@ -891,6 +1111,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--diameter_scale_max", type=float, default=1.5)
     ap.add_argument("--num_diameter_grid", type=int, default=11)
     ap.add_argument("--selection_tie_rel_tol", type=float, default=0.05)
+    ap.add_argument("--num_workers", type=int, default=1)
     ap.add_argument("--ramp_update_minutes", type=int, default=15)
     ap.add_argument("--ramp_shape", type=str, default="quadratic", choices=["linear", "quadratic"])
     ap.add_argument("--warmup_days", type=int, default=0)
@@ -909,6 +1130,7 @@ def build_argparser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_argparser().parse_args()
+    success_radii_m = parse_float_list(args.success_radii_m)
     set_seed(args.seed)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -938,6 +1160,7 @@ def main() -> None:
     predictor_ckpt: Optional[Dict[str, Any]] = None
     detector: Optional[LeakDetector] = None
     pipe_ids_in_order: List[str] = load_pipe_ids_from_inp(args.inp_path)
+    distance_oracle = PipeDistanceOracle(args.inp_path, pipe_ids_in_order)
     corpus: Optional[LeakScenarioCorpus] = None
     scene_indices: List[int] = []
 
@@ -961,6 +1184,7 @@ def main() -> None:
             device=device,
             args=args,
         )
+        distance_oracle = PipeDistanceOracle(args.inp_path, pipe_ids_in_order)
 
     summaries: List[Dict[str, Any]] = []
     failures: List[Dict[str, Any]] = []
@@ -1067,6 +1291,8 @@ def main() -> None:
                     calib_window_start=calib_start,
                     calib_window_end=calib_end,
                     returncode=returncode,
+                    distance_oracle=distance_oracle,
+                    success_radii_m=success_radii_m,
                 )
                 summaries.append(summary)
                 if not args.quiet:
@@ -1089,8 +1315,16 @@ def main() -> None:
     summary_df = pd.DataFrame(summaries)
     summary_csv = out_dir / "summary.csv"
     summary_df.to_csv(summary_csv, index=False)
+    aggregates = aggregate_summary_metrics(summary_df, success_radii_m)
     summary_json = out_dir / "summary.json"
-    save_json(summary_json, {"args": vars(args), "n_summary": len(summaries), "failures": failures, "elapsed_sec": time.time() - t0})
+    save_json(summary_json, {
+        "args": vars(args),
+        "success_radii_m": success_radii_m,
+        "n_summary": len(summaries),
+        "failures": failures,
+        "elapsed_sec": time.time() - t0,
+        "metrics": aggregates,
+    })
 
     print("[DONE]")
     print(f"  scenes: {len(rows)}")
@@ -1098,13 +1332,26 @@ def main() -> None:
     print(f"  failures: {len(failures)}")
     print(f"  summary_csv: {summary_csv}")
     print(f"  summary_json: {summary_json}")
-    if len(summary_df) > 0 and "pipe_exact_match" in summary_df.columns:
-        for mode, sub in summary_df.groupby("mode"):
-            ok_sub = sub[sub["calibration_ok"].astype(bool)] if "calibration_ok" in sub.columns else sub
-            if len(ok_sub) > 0:
-                acc = float(ok_sub["pipe_exact_match"].astype(float).mean()) if "pipe_exact_match" in ok_sub.columns else float("nan")
-                print(f"  {mode}: n={len(ok_sub)} pipe_exact_acc={acc:.4f}")
+    print_aggregate_metrics(aggregates, success_radii_m)
 
 
 if __name__ == "__main__":
     main()
+
+# python -u tests/calibration_sanity_check.py \
+#   --data_root data/simulate/L-TOWN-A/leakage/single_sc36 \
+#   --config configs/sim_LTA.yaml \
+#   --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+#   --out_dir results/Tmp/calibration_check \
+#   --calibrate_script scripts/calibrate_known_state.py \
+#   --modes detector_event \
+#   --scene_index 0 --max_scenes 100 --max_detector_windows 32 --shuffle_scenes \
+#   --predictor_ckpt results/L-TOWN-A/predictor_normal.pt \
+#   --detector_ckpt results/L-TOWN-A/detector_normal.ckpt \
+#   --severity_output_mode normalized --severity_scale 32 \
+#   --topk 30 \
+#   --probe_pre 1h --calib_window_mode duration --calib_offset 15min --calib_duration 2h --rolling_steps 3 \
+#   --sim_noise_mode config_noise \
+#   --diameter_scale_min 0.5 --diameter_scale_max 1.5 \
+#   --num_diameter_grid 30 --selection_tie_rel_tol 0.05 \
+#   --num_workers 20

@@ -40,6 +40,7 @@ import sys
 import random
 import re
 import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
@@ -421,7 +422,7 @@ def run_pressure_simulation(
     _set_solver_options(wn, cfg, duration_seconds=duration_seconds, step_min=step_min)
 
     time_index_all = build_time_index(start_dt, duration_seconds=duration_seconds, step_min=step_min)
-    ex._apply_pattern_and_demand_noise(wn, time_index=time_index_all, step_min=step_min)
+    ex._apply_pattern_and_demand_noise(wn, time_index=time_index_all, step_min=step_min)  # pylint: disable=protected-access
 
     enable_wntr_leak_area_setter()
     ex._inject_leaks_with_ramp(
@@ -518,14 +519,24 @@ def rolling_mean_frame(df: pd.DataFrame, rolling_steps: int, *, name: str) -> pd
     if df.empty:
         raise ValueError(f"Cannot smooth empty frame: {name}")
     if len(df) < rolling_steps:
-        raise ValueError(f"Not enough samples for rolling mean of {name}: n={len(df)}, rolling_steps={rolling_steps}")
+        raise ValueError(
+            f"Not enough samples for rolling mean of {name}: n={len(df)}, "
+            f"rolling_steps={rolling_steps}"
+        )
     out = df.sort_index().rolling(window=rolling_steps, min_periods=rolling_steps).mean().dropna(how="all")
     if out.empty:
         raise ValueError(f"Rolling mean produced no samples for {name}")
     return out
 
 
-def prepare_metric_frame(df: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp, *, rolling_steps: int, name: str) -> pd.DataFrame:
+def prepare_metric_frame(
+    df: pd.DataFrame,
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    *,
+    rolling_steps: int,
+    name: str,
+) -> pd.DataFrame:
     sub = select_window_frame(df, start, end, name=name)
     return rolling_mean_frame(sub, rolling_steps, name=name)
 
@@ -685,6 +696,124 @@ def estimate_candidate_local_head(
     }
 
 
+
+# -------------------------- parallel grid simulation --------------------------
+
+def run_grid_simulation_task(task: Dict[str, Any]) -> Dict[str, Any]:
+    """Run one S+B candidate simulation and return one grid-score row.
+
+    This function is intentionally top-level so it can be used by
+    ProcessPoolExecutor under multiprocessing spawn/fork modes.
+    """
+    cfg = SimConfig.from_yaml(str(task["config"]))
+    try:
+        cfg.simulation.warmup_days = int(task["warmup_days"])
+    except Exception:
+        pass
+    try:
+        cfg.meta.random_seed = int(task["seed"])
+    except Exception:
+        pass
+
+    pipe_id = str(task["pipe_id"])
+    rank = int(task["detector_rank"])
+    grid_idx = int(task["grid_idx"])
+    d = float(task["diameter_m"])
+    scenario_id = str(task["scenario_id"])
+
+    scen_sb = build_candidate_scenario(
+        scenario_id=scenario_id,
+        state_leaks=task["state_leaks"],
+        candidate_pipe_id=pipe_id,
+        candidate_diameter_m=d,
+        candidate_discharge_coeff=float(task["candidate_discharge_coeff"]),
+        event_datetime=pd.Timestamp(task["event_datetime"]),
+        probe_start=pd.Timestamp(task["probe_start"]),
+        probe_end=pd.Timestamp(task["probe_end"]),
+    )
+    sim_sb = run_pressure_simulation(
+        base_cfg=cfg,
+        scenario=scen_sb,
+        scenario_seed=int(task["seed"]),
+        ramp_update_minutes=int(task["ramp_update_minutes"]),
+        ramp_shape=str(task["ramp_shape"]),
+        default_discharge_coeff=float(task["default_discharge_coeff"]),
+        sim_noise_mode=str(task["sim_noise_mode"]),
+    )
+    sim_sb_metric = prepare_metric_frame(
+        sim_sb["sensors_gt"],
+        pd.Timestamp(task["calib_window_start"]),
+        pd.Timestamp(task["calib_window_end"]),
+        rolling_steps=int(task["rolling_steps"]),
+        name=f"sim_SB_{pipe_id}",
+    )
+    metrics = compute_metrics(
+        obs_frame=task["obs_metric"],
+        sim_s_frame=task["sim_s_metric"],
+        sim_sb_frame=sim_sb_metric,
+        sensor_ids=task["sensor_ids"],
+    )
+    return {
+        "pipe_id": pipe_id,
+        "detector_rank": rank,
+        "detector_softmax": float(task["detector_softmax"]),
+        "grid_idx": grid_idx,
+        "diameter_scale": float(task["diameter_scale"]),
+        "diameter_m": d,
+        "area_m2": diameter_to_area_m2(d),
+        "initial_diameter_m": float(task["initial_diameter_m"]),
+        "initial_area_m2": float(task["initial_area_m2"]),
+        "local_head_m": float(task["local_head_m"]),
+        "local_head_source": str(task.get("local_head_source", "")),
+        "endpoint_u": str(task.get("endpoint_u", "")),
+        "endpoint_v": str(task.get("endpoint_v", "")),
+        "head_warning": str(task.get("head_warning", "")),
+        **metrics,
+    }
+
+
+def execute_grid_tasks(tasks: List[Dict[str, Any]], *, num_workers: int) -> List[Dict[str, Any]]:
+    total = len(tasks)
+    if total == 0:
+        return []
+
+    rows: List[Dict[str, Any]] = []
+    num_workers = int(num_workers)
+    if num_workers <= 1:
+        print(f"[GRID] running {total} grid simulations serially", flush=True)
+        for i, task in enumerate(tasks, start=1):
+            row = run_grid_simulation_task(task)
+            rows.append(row)
+            print(
+                f"[GRID] done {i}/{total} rank={row['detector_rank']} pipe={row['pipe_id']} "
+                f"grid={row['grid_idx']} rmse={row['candidate_abs_rmse']:.6f}",
+                flush=True,
+            )
+        return rows
+
+    worker_count = min(num_workers, total)
+    print(f"[GRID] running {total} grid simulations with num_workers={worker_count}", flush=True)
+    with ProcessPoolExecutor(max_workers=worker_count) as ex:
+        future_to_task = {ex.submit(run_grid_simulation_task, task): task for task in tasks}
+        for i, fut in enumerate(as_completed(future_to_task), start=1):
+            task = future_to_task[fut]
+            try:
+                row = fut.result()
+            except Exception as e:
+                raise RuntimeError(
+                    f"Grid simulation failed for pipe={task.get('pipe_id')} "
+                    f"rank={task.get('detector_rank')} grid={task.get('grid_idx')} "
+                    f"diameter={task.get('diameter_m')}: {e}"
+                ) from e
+            rows.append(row)
+            print(
+                f"[GRID] done {i}/{total} rank={row['detector_rank']} pipe={row['pipe_id']} "
+                f"grid={row['grid_idx']} rmse={row['candidate_abs_rmse']:.6f}",
+                flush=True,
+            )
+    return rows
+
+
 # -------------------------- selection / output state --------------------------
 
 def select_best_candidate(best_rows: List[Dict[str, Any]], *, tie_rel_tol: float) -> Tuple[Dict[str, Any], str]:
@@ -760,6 +889,7 @@ def append_calibrated_event(
             "calib_ratio": float(args.calib_ratio),
             "rolling_steps": int(args.rolling_steps),
             "sim_noise_mode": str(args.sim_noise_mode),
+            "num_workers": int(args.num_workers),
             "target_flow_m3h": float(detector_event["target_flow_m3h"]),
             "local_head_m": float(selected.get("local_head_m", 0.0)),
             "local_head_source": str(selected.get("local_head_source", "")),
@@ -835,6 +965,7 @@ def main() -> None:
     # simulator options
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--sim_noise_mode", type=str, default="deterministic", choices=["deterministic", "config_noise"], help="deterministic disables random structure/demand noise; config_noise follows config noise switches")
+    ap.add_argument("--num_workers", type=int, default=1, help="number of worker processes for candidate grid simulations; 1 means serial execution")
     ap.add_argument("--ramp_update_minutes", type=int, default=15)
     ap.add_argument("--ramp_shape", type=str, default="quadratic", choices=["linear", "quadratic"])
     ap.add_argument("--allow_duplicate_pipe", action="store_true", default=False)
@@ -891,6 +1022,8 @@ def main() -> None:
         raise ValueError("calib_ratio must be in (0, 1] when calib_window_mode='ratio'")
     if int(args.rolling_steps) <= 0:
         raise ValueError("rolling_steps must be >0")
+    if int(args.num_workers) <= 0:
+        raise ValueError("num_workers must be >0")
 
     probe_start = event_dt - probe_pre
 
@@ -907,7 +1040,8 @@ def main() -> None:
         n_available = int(len(obs_available))
         n_use = max(1, int(math.ceil(n_available * float(args.calib_ratio))))
         n_use = min(n_use, n_available)
-        # Add 1ns so select_window_frame's half-open [start, end) interval includes the last selected timestamp.
+        # Use the first n_use available observed samples after calib_offset. Add 1ns so
+        # select_window_frame's half-open [start, end) interval includes the last selected timestamp.
         calib_window_end = pd.Timestamp(obs_available.index[n_use - 1]) + pd.Timedelta(nanoseconds=1)
     probe_end = calib_window_end
 
@@ -924,7 +1058,7 @@ def main() -> None:
     print(f"[INFO] candidates={len(event['candidates'])} sensor_count={len(sensor_ids)}")
     print(f"[INFO] probe range: {probe_start} -> {probe_end}")
     print(f"[INFO] calibration pressure window: {calib_window_start} -> {calib_window_end} mode={args.calib_window_mode}")
-    print(f"[INFO] rolling_steps={args.rolling_steps} sim_noise_mode={args.sim_noise_mode}")
+    print(f"[INFO] rolling_steps={args.rolling_steps} sim_noise_mode={args.sim_noise_mode} num_workers={args.num_workers}")
 
     # Baseline known-state simulation S.
     scen_s = build_known_state_scenario(
@@ -953,7 +1087,13 @@ def main() -> None:
     scales = np.linspace(float(args.diameter_scale_min), float(args.diameter_scale_max), int(args.num_diameter_grid))
     candidate_best_rows: List[Dict[str, Any]] = []
     grid_rows: List[Dict[str, Any]] = []
+    grid_tasks: List[Dict[str, Any]] = []
 
+    print(
+        f"[GRID] preparing tasks for {len(event['candidates'])} candidate pipes × "
+        f"{len(scales)} diameter scales = {len(event['candidates']) * len(scales)} simulations",
+        flush=True,
+    )
     for cand_idx, cand in enumerate(event["candidates"], start=1):
         pipe_id = str(cand["pipe_id"])
         rank = int(cand.get("rank", cand_idx))
@@ -979,51 +1119,25 @@ def main() -> None:
         )
         d0 = area_to_diameter_m(area0)
 
-        print(f"[CAND] rank={rank} pipe={pipe_id} softmax={softmax:.6f} local_head={local_head:.3f} d0={d0:.6e}")
+        print(
+            f"[CAND] {cand_idx}/{len(event['candidates'])} rank={rank} pipe={pipe_id} "
+            f"softmax={softmax:.6f} local_head={local_head:.3f} d0={d0:.6e}",
+            flush=True,
+        )
 
-        best_for_pipe: Optional[Dict[str, Any]] = None
         for grid_idx, scale in enumerate(scales, start=1):
             d = float(d0 * float(scale))
             scenario_id = f"calib_rank{rank:02d}_{sanitize_id(pipe_id)}_g{grid_idx:02d}_d{d:.6e}"
-            scen_sb = build_candidate_scenario(
-                scenario_id=scenario_id,
-                state_leaks=state.get("known_leaks", []),
-                candidate_pipe_id=pipe_id,
-                candidate_diameter_m=d,
-                candidate_discharge_coeff=float(event.get("discharge_coeff", args.default_discharge_coeff)),
-                event_datetime=event_dt,
-                probe_start=probe_start,
-                probe_end=probe_end,
-            )
-            sim_sb = run_pressure_simulation(
-                base_cfg=cfg,
-                scenario=scen_sb,
-                scenario_seed=int(args.seed),
-                ramp_update_minutes=int(args.ramp_update_minutes),
-                ramp_shape=str(args.ramp_shape),
-                default_discharge_coeff=float(args.default_discharge_coeff),
-                sim_noise_mode=str(args.sim_noise_mode),
-            )
-            sim_sb_metric = prepare_metric_frame(
-                sim_sb["sensors_gt"],
-                calib_window_start,
-                calib_window_end,
-                rolling_steps=int(args.rolling_steps),
-                name=f"sim_SB_{pipe_id}",
-            )
-            metrics = compute_metrics(
-                obs_frame=obs_metric,
-                sim_s_frame=sim_s_metric,
-                sim_sb_frame=sim_sb_metric,
-                sensor_ids=sensor_ids,
-            )
-            row = {
+            grid_tasks.append({
+                "config": str(args.config),
+                "warmup_days": int(args.warmup_days),
+                "state_leaks": state.get("known_leaks", []),
                 "pipe_id": pipe_id,
                 "detector_rank": rank,
                 "detector_softmax": softmax,
+                "grid_idx": int(grid_idx),
                 "diameter_scale": float(scale),
                 "diameter_m": d,
-                "area_m2": diameter_to_area_m2(d),
                 "initial_diameter_m": float(d0),
                 "initial_area_m2": float(area0),
                 "local_head_m": local_head,
@@ -1031,21 +1145,45 @@ def main() -> None:
                 "endpoint_u": str(head_info.get("endpoint_u", "")),
                 "endpoint_v": str(head_info.get("endpoint_v", "")),
                 "head_warning": str(head_info.get("warning", "")),
-                **metrics,
-            }
-            grid_rows.append(row)
-            if best_for_pipe is None or float(row["candidate_abs_rmse"]) < float(best_for_pipe["candidate_abs_rmse"]):
-                best_for_pipe = row
+                "candidate_discharge_coeff": float(event.get("discharge_coeff", args.default_discharge_coeff)),
+                "event_datetime": str(event_dt),
+                "probe_start": str(probe_start),
+                "probe_end": str(probe_end),
+                "calib_window_start": str(calib_window_start),
+                "calib_window_end": str(calib_window_end),
+                "rolling_steps": int(args.rolling_steps),
+                "seed": int(args.seed),
+                "ramp_update_minutes": int(args.ramp_update_minutes),
+                "ramp_shape": str(args.ramp_shape),
+                "default_discharge_coeff": float(args.default_discharge_coeff),
+                "sim_noise_mode": str(args.sim_noise_mode),
+                "obs_metric": obs_metric,
+                "sim_s_metric": sim_s_metric,
+                "sensor_ids": sensor_ids,
+                "scenario_id": scenario_id,
+            })
 
-        if best_for_pipe is None:
+    grid_rows = execute_grid_tasks(grid_tasks, num_workers=int(args.num_workers))
+
+    by_pipe: Dict[str, List[Dict[str, Any]]] = {}
+    for row in grid_rows:
+        by_pipe.setdefault(str(row["pipe_id"]), []).append(row)
+
+    for cand_idx, cand in enumerate(event["candidates"], start=1):
+        pipe_id = str(cand["pipe_id"])
+        rows_for_pipe = by_pipe.get(pipe_id, [])
+        if not rows_for_pipe:
             raise RuntimeError(f"No grid results for candidate pipe={pipe_id}")
-        best_row = dict(best_for_pipe)
+        best_row = min(rows_for_pipe, key=lambda r: float(r["candidate_abs_rmse"]))
+        best_row = dict(best_row)
         best_row["best_diameter_m"] = float(best_row["diameter_m"])
         best_row["best_area_m2"] = float(best_row["area_m2"])
         candidate_best_rows.append(best_row)
         print(
-            f"[BEST] pipe={pipe_id} d={best_row['best_diameter_m']:.6e} "
-            f"rmse={best_row['candidate_abs_rmse']:.6f} drop_cos={best_row['drop_cos']:.4f} norm_ratio={best_row['norm_ratio']:.4f}"
+            f"[BEST] {cand_idx}/{len(event['candidates'])} pipe={pipe_id} "
+            f"d={best_row['best_diameter_m']:.6e} rmse={best_row['candidate_abs_rmse']:.6f} "
+            f"drop_cos={best_row['drop_cos']:.4f} norm_ratio={best_row['norm_ratio']:.4f}",
+            flush=True,
         )
 
     selected, selection_reason = select_best_candidate(candidate_best_rows, tie_rel_tol=float(args.selection_tie_rel_tol))
@@ -1096,6 +1234,7 @@ def main() -> None:
                 "calib_window_mode": str(args.calib_window_mode),
                 "rolling_steps": int(args.rolling_steps),
                 "sim_noise_mode": str(args.sim_noise_mode),
+                "num_workers": int(args.num_workers),
             },
             "args": vars(args),
         }
