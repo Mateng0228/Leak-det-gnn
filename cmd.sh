@@ -31,8 +31,8 @@
 
 # python -u src/data_gen/pipeline_generation.py \
 #   --config configs/sim_LTA.yaml \
-#   --output_dir data/simulate/L-TOWN-A/pipeline/l3_i1d \
-#   --seed 101 --num_leaks 3 --event_interval 1d \
+#   --output_dir data/simulate/L-TOWN-A/pipeline/l4_i1d \
+#   --seed 202 --num_leaks 4 --event_interval 1d \
 #   --pipe_sampling_mode random
 
 
@@ -100,13 +100,22 @@
 #   --epochs 5 --lr 5e-5 --seed 42 --log_every 100
 
 
-python -u scripts/run_pipeline.py \
-  --scenario_dir data/simulate/L-TOWN-A/pipeline/l1_i1d \
-  --config configs/sim_LTA.yaml \
-  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
-  --run_dir results/Pipeline/l1_i1d \
-  --init_predictor_ckpt results/L-TOWN-A/predictor_normal.pt \
-  --init_detector_ckpt results/L-TOWN-A/detector_normal.ckpt \
-  --trigger_window_count 6 --trigger_min_hits 4 --event_aggregation_duration 60min --cooldown_duration 5h \
-  --topk 30 --no-adapt_detector \
-  --seed 42
+
+# python -u scripts/run_pipeline.py \
+#   --scenario_dir data/simulate/L-TOWN-A/pipeline/l4_i1d \
+#   --config configs/sim_LTA.yaml \
+#   --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+#   --run_dir results/Pipeline/l4_i1d \
+#   --init_predictor_ckpt results/L-TOWN-A/predictor_normal.pt \
+#   --init_detector_ckpt results/L-TOWN-A/detector_normal.ckpt \
+#   --trigger_window_count 8 --trigger_min_hits 6 --event_aggregation_duration 3h --cooldown_duration 6h \
+#   --data_gen_num_workers 36 \
+#   --seed 42
+
+# p458 --show-labels tests/candidates.txt
+python tests/viz_pipe_distance.py \
+  --inp data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --anchor p188 \
+  --candidates-file tests/candidates.txt \
+  --distance-mode centerline  \
+  --out tests/anchor_candidates.png \

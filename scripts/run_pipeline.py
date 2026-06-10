@@ -731,7 +731,7 @@ def build_normal_generation_cmd(*, args: argparse.Namespace, state_json: Path, p
         "--known_state", str(state_json),
         "--n_scenarios", "200",
         "--duration_list", "14d",
-        "--num_workers", "20",
+        "--num_workers", str(int(args.data_gen_num_workers)),
         "--groups_per_shard", "100",
         "--seed", str(int(seed)),
     ]
@@ -764,7 +764,6 @@ def build_train_predictor_cmd(
         "--best_suffix", str(suffix),
         "--epochs", "30",
         "--seed", str(int(seed)),
-        "--quiet",
     ]
 
 
@@ -779,10 +778,9 @@ def build_inc_leak_generation_cmd(*, args: argparse.Namespace, state_json: Path,
         "--new_per_pipe", "8",
         "--pre_list", "12h",
         "--post_list", "24h",
-        "--num_workers", "24",
+        "--num_workers", str(int(args.data_gen_num_workers)),
         "--groups_per_shard", "1024",
         "--seed", str(int(seed)),
-        "--quiet",
     ]
 
 
@@ -816,7 +814,6 @@ def build_train_detector_main_cmd(
         "--epochs", "5",
         "--lr", "5e-5",
         "--seed", str(int(seed)),
-        "--quiet",
     ]
 
 
@@ -854,7 +851,6 @@ def build_train_detector_severity_cmd(
         "--epochs", "10",
         "--lr", "5e-5",
         "--seed", str(int(seed)),
-        "--quiet",
     ]
 
 
@@ -1176,6 +1172,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--adapt_detector", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--adapt_detector_severity", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--keep_adaptation_data", action="store_true", default=False, help="keep generated predictor/detector adaptation datasets for debugging")
+    ap.add_argument("--data_gen_num_workers", type=int, default=24, help="num_workers for normal_generation and inc_leak_generation")
 
     # Event-level evaluation.
     ap.add_argument("--event_match_radius_m", type=float, default=300.0)
@@ -1205,6 +1202,8 @@ def build_argparser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_argparser().parse_args()
+    if int(args.data_gen_num_workers) <= 0:
+        raise ValueError("--data_gen_num_workers must be positive")
     set_seed(args.seed)
     scenario_dir = Path(args.scenario_dir)
     run_dir = Path(args.run_dir)
