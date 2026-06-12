@@ -535,7 +535,7 @@ if __name__ == "__main__":
 # # p861 p850 --show-labels tests/candidates.txt
 # python tests/viz_pipe_distance.py \
 #   --inp data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
-#   --anchor p861 \
-#   --candidates p850 \
+#   --anchor p860 \
+#   --candidates-file results/Pipeline/l4_i1d/events/event_002/detector_event.json \
 #   --distance-mode centerline  \
 #   --out tests/anchor_candidates.png \
