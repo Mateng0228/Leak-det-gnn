@@ -348,15 +348,25 @@ class PipeDistanceOracle:
             self.node_dist_cache[start] = _dijkstra(self.node_adj, start)
         return self.node_dist_cache[start]
 
-    def pipe_distance(self, p: int, q: int) -> float:
+    def endpoint_gap_distance(self, p: int, q: int) -> float:
         if int(p) == int(q):
             return 0.0
         up, vp = int(self.pipe_ends[p, 0]), int(self.pipe_ends[p, 1])
         uq, vq = int(self.pipe_ends[q, 0]), int(self.pipe_ends[q, 1])
         d_up = self._node_dists(up)
         d_vp = self._node_dists(vp)
-        dmin = min(float(d_up[uq]), float(d_up[vq]), float(d_vp[uq]), float(d_vp[vq]))
-        return float(dmin + 0.5 * float(self.pipe_len[p]) + 0.5 * float(self.pipe_len[q]))
+        return float(min(float(d_up[uq]), float(d_up[vq]), float(d_vp[uq]), float(d_vp[vq])))
+
+    def endpoint_gap_distance_by_id(self, pipe_a: str, pipe_b: str) -> float:
+        if str(pipe_a) not in self.pipe_to_idx or str(pipe_b) not in self.pipe_to_idx:
+            return float("nan")
+        return self.endpoint_gap_distance(self.pipe_to_idx[str(pipe_a)], self.pipe_to_idx[str(pipe_b)])
+
+    def pipe_distance(self, p: int, q: int) -> float:
+        if int(p) == int(q):
+            return 0.0
+        gap = self.endpoint_gap_distance(p, q)
+        return float(gap + 0.5 * float(self.pipe_len[p]) + 0.5 * float(self.pipe_len[q]))
 
     def pipe_distance_by_id(self, pipe_a: str, pipe_b: str) -> float:
         if str(pipe_a) not in self.pipe_to_idx or str(pipe_b) not in self.pipe_to_idx:
@@ -380,7 +390,7 @@ def area_to_diameter_m(area: float) -> float:
     return float(np.sqrt(4.0 * area / np.pi)) if area > 0 else 0.0
 
 
-def candidate_connected_components(candidate_pipe_ids: Sequence[str], *, distance_oracle: PipeDistanceOracle) -> List[List[str]]:
+def candidate_connected_components(candidate_pipe_ids: Sequence[str], *, distance_oracle: PipeDistanceOracle, max_endpoint_gap_m: float = 1.0) -> List[List[str]]:
     # Deduplicate while preserving candidate order.
     pipe_ids: List[str] = []
     seen: Set[str] = set()
@@ -401,6 +411,19 @@ def candidate_connected_components(candidate_pipe_ids: Sequence[str], *, distanc
             for b in plist:
                 if a != b and b in cand_set:
                     adj[a].add(b)
+
+    # Also connect candidate pipes whose endpoints are connected through short non-pipe links on the full EPANET link graph.
+    max_gap = float(max_endpoint_gap_m)
+    if np.isfinite(max_gap) and max_gap >= 0:
+        for ia, pa in enumerate(pipe_ids):
+            for pb in pipe_ids[ia + 1:]:
+                if pb in adj[pa]:
+                    continue
+                gap = distance_oracle.endpoint_gap_distance_by_id(pa, pb)
+                if np.isfinite(gap) and gap <= max_gap:
+                    adj[pa].add(pb)
+                    adj[pb].add(pa)
+
     comps: List[List[str]] = []
     visited: Set[str] = set()
     for pid in pipe_ids:
@@ -484,7 +507,7 @@ def selected_candidate_row(candidate_df: pd.DataFrame, selected_pipe_id: str) ->
     return dict(candidate_df.iloc[0].to_dict()) if len(candidate_df) else {}
 
 
-def compute_candidate_concentration(candidate_scores_csv: str | Path, *, top_m: int, distance_oracle: PipeDistanceOracle) -> Dict[str, Any]:
+def compute_candidate_concentration(candidate_scores_csv: str | Path, *, top_m: int, distance_oracle: PipeDistanceOracle, max_endpoint_gap_m: float = 1.0) -> Dict[str, Any]:
     df = load_candidate_scores(candidate_scores_csv)
     if len(df) == 0:
         return {
@@ -493,10 +516,11 @@ def compute_candidate_concentration(candidate_scores_csv: str | Path, *, top_m: 
             "dominant_component_ratio": 0.0,
             "component_gap_weighted_m": float("nan"),
             "dominant_component_pipes": [],
+            "candidate_component_max_endpoint_gap_m": float(max_endpoint_gap_m),
         }
     top = df.head(max(1, int(top_m)))
     pipe_ids = [str(x) for x in top["pipe_id"].tolist()]
-    comps = candidate_connected_components(pipe_ids, distance_oracle=distance_oracle)
+    comps = candidate_connected_components(pipe_ids, distance_oracle=distance_oracle, max_endpoint_gap_m=float(max_endpoint_gap_m))
     n = len(set(pipe_ids))
     dom = comps[0] if comps else []
     dom_ratio = float(len(dom) / max(n, 1))
@@ -508,6 +532,7 @@ def compute_candidate_concentration(candidate_scores_csv: str | Path, *, top_m: 
         "dominant_component_ratio": float(dom_ratio),
         "component_gap_weighted_m": float(gap_w),
         "dominant_component_pipes": list(map(str, dom)),
+        "candidate_component_max_endpoint_gap_m": float(max_endpoint_gap_m),
     }
 
 def concentration_pass(stats: Dict[str, Any], *, min_dominant_ratio: float, max_component_gap_m: float) -> bool:
@@ -582,7 +607,7 @@ def build_shadow_state_candidate(
         return None, {"shadow_proposal_mode": "none", "shadow_proposal_reason": "invalid_selected_leak"}
 
     active_count = len(active_shadow_leaks(state))
-    if active_count >= int(args.max_active_shadows):
+    if int(args.max_active_shadows) > 0 and active_count >= int(args.max_active_shadows):
         return None, {"shadow_proposal_mode": "none", "shadow_proposal_reason": "max_active_shadows_reached"}
 
     shadow_id = next_shadow_id(state)
@@ -940,6 +965,26 @@ def build_detector_event_from_windows(
     }
 
 
+
+def infer_event_flow_m3h(*, calibrated_leak: Dict[str, Any], selected_row: Dict[str, Any], detector_event: Dict[str, Any]) -> Tuple[float, str]:
+    key_order = [
+        (calibrated_leak, "avg_severity_m3h", "calibrated_leak.avg_severity_m3h"),
+        (calibrated_leak, "calibrated_flow_m3h", "calibrated_leak.calibrated_flow_m3h"),
+        (calibrated_leak, "flow_m3h", "calibrated_leak.flow_m3h"),
+        (calibrated_leak, "target_flow_m3h", "calibrated_leak.target_flow_m3h"),
+        (selected_row, "avg_severity_m3h", "selected_row.avg_severity_m3h"),
+        (selected_row, "calibrated_flow_m3h", "selected_row.calibrated_flow_m3h"),
+        (selected_row, "flow_m3h", "selected_row.flow_m3h"),
+        (selected_row, "target_flow_m3h", "selected_row.target_flow_m3h"),
+        (selected_row, "severity_m3h", "selected_row.severity_m3h"),
+        (detector_event, "target_flow_m3h", "detector_event.target_flow_m3h"),
+    ]
+    for obj, key, source in key_order:
+        val = safe_float(obj.get(key) if isinstance(obj, dict) else None, default=float("nan"))
+        if np.isfinite(val):
+            return float(val), source
+    return float("nan"), "unavailable"
+
 # -----------------------------------------------------------------------------
 # Adaptation command builders
 # -----------------------------------------------------------------------------
@@ -1043,7 +1088,16 @@ def build_train_predictor_cmd(
     ]
 
 
-def build_inc_leak_generation_cmd(*, args: argparse.Namespace, state_json: Path, detector_data_dir: Path, seed: int) -> List[str]:
+def build_inc_leak_generation_cmd(
+    *,
+    args: argparse.Namespace,
+    state_json: Path,
+    detector_data_dir: Path,
+    seed: int,
+    new_per_pipe: int = 8,
+    pre_list: str = "12h",
+    post_list: str = "24h",
+) -> List[str]:
     script = resolve_script_path("inc_leak_generation")
     return [
         sys.executable, "-u", str(script),
@@ -1051,9 +1105,9 @@ def build_inc_leak_generation_cmd(*, args: argparse.Namespace, state_json: Path,
         "--output_root", str(detector_data_dir),
         "--known_state", str(state_json),
         "--new_pipe_sample_ratio", "1.0",
-        "--new_per_pipe", "8",
-        "--pre_list", "12h",
-        "--post_list", "24h",
+        "--new_per_pipe", str(int(new_per_pipe)),
+        "--pre_list", str(pre_list),
+        "--post_list", str(post_list),
         "--num_workers", str(int(args.data_gen_num_workers)),
         "--groups_per_shard", "1024",
         "--seed", str(int(seed))
@@ -1068,6 +1122,9 @@ def build_train_detector_main_cmd(
     init_detector_ckpt: Path,
     detector_out_dir: Path,
     seed: int,
+    train_scene_count: int = 5,
+    val_scene_count: int = 2,
+    test_scene_count: int = 1,
 ) -> List[str]:
     script = resolve_script_path("train_detector")
     return [
@@ -1078,9 +1135,9 @@ def build_train_detector_main_cmd(
         "--inp_path", str(args.inp_path),
         "--residual_sources", "predictor",
         "--precompute_predictor",
-        "--train_scene_count", "5",
-        "--val_scene_count", "2",
-        "--test_scene_count", "1",
+        "--train_scene_count", str(int(train_scene_count)),
+        "--val_scene_count", str(int(val_scene_count)),
+        "--test_scene_count", str(int(test_scene_count)),
         "--leak_samples_per_scene", "30",
         "--noleak_samples_per_scene", "15",
         "--eval_stride", "8",
@@ -1101,6 +1158,9 @@ def build_train_detector_severity_cmd(
     init_detector_ckpt: Path,
     detector_out_dir: Path,
     seed: int,
+    train_scene_count: int = 5,
+    val_scene_count: int = 2,
+    test_scene_count: int = 1,
 ) -> List[str]:
     script = resolve_script_path("train_detector")
     return [
@@ -1113,9 +1173,9 @@ def build_train_detector_severity_cmd(
         "--residual_sources", "predictor",
         "--precompute_predictor",
         "--severity_calibrate",
-        "--train_scene_count", "5",
-        "--val_scene_count", "2",
-        "--test_scene_count", "1",
+        "--train_scene_count", str(int(train_scene_count)),
+        "--val_scene_count", str(int(val_scene_count)),
+        "--test_scene_count", str(int(test_scene_count)),
         "--leak_samples_per_scene", "60",
         "--noleak_samples_per_scene", "0",
         "--det_weight", "0.0",
@@ -1224,13 +1284,10 @@ def adapt_after_shadow(
     state_idx: int,
     state_json: Path,
     current_predictor_ckpt: Path,
+    current_detector_ckpt: Path,
     dataset_seed: int,
-) -> Tuple[Path, List[Dict[str, Any]]]:
-    """Predictor-only lightweight adaptation for REJECT_SHADOW.
-
-    The returned checkpoint is kept inside event_dir until the post-check decides
-    whether to promote it to the global checkpoint stream.
-    """
+) -> Tuple[Path, Optional[Path], List[Dict[str, Any]]]:
+    """Lightweight adaptation for REJECT_SHADOW. """
     commands: List[Dict[str, Any]] = []
     logs_dir = event_dir / "logs"
 
@@ -1268,7 +1325,59 @@ def adapt_after_shadow(
         raise FileNotFoundError(f"shadow predictor checkpoint not found: {updated_predictor_src}")
     append_jsonl(run_log_path, {"time": now(), "type": "adapt_shadow", "state_idx": state_idx, "step": "train_predictor", "ckpt": str(updated_predictor_src)})
     remove_dir(predictor_data_dir, keep=bool(args.keep_adaptation_data), quiet=bool(args.quiet))
-    return updated_predictor_src, commands
+
+    updated_detector_src: Optional[Path] = None
+    if bool(args.shadow_adapt_detector):
+        detector_data_dir = event_dir / "shadow_detector_data"
+        cmd = build_inc_leak_generation_cmd(
+            args=args,
+            state_json=state_json,
+            detector_data_dir=detector_data_dir,
+            seed=dataset_seed,
+            new_per_pipe=int(args.shadow_inc_new_per_pipe),
+            pre_list=str(args.shadow_inc_pre_list),
+            post_list=str(args.shadow_inc_post_list),
+        )
+        commands.append(run_command(cmd, log_dir=logs_dir, name="03_shadow_inc_leak_generation", quiet=bool(args.quiet)))
+        append_jsonl(run_log_path, {"time": now(), "type": "adapt_shadow", "state_idx": state_idx, "step": "inc_leak_generation", "dir": str(detector_data_dir)})
+
+        detector_out_dir = event_dir / "shadow_detector_fit"
+        cmd = build_train_detector_main_cmd(
+            args=args,
+            detector_data_dir=detector_data_dir,
+            predictor_ckpt=updated_predictor_src,
+            init_detector_ckpt=current_detector_ckpt,
+            detector_out_dir=detector_out_dir,
+            seed=dataset_seed,
+            train_scene_count=int(args.shadow_detector_train_scene_count),
+            val_scene_count=int(args.shadow_detector_val_scene_count),
+            test_scene_count=int(args.shadow_detector_test_scene_count),
+        )
+        commands.append(run_command(cmd, log_dir=logs_dir, name="04_shadow_train_detector", quiet=bool(args.quiet)))
+        updated_detector_src = detector_out_dir / "best_predictor.ckpt"
+
+        if bool(args.adapt_detector_severity):
+            detector_sev_dir = event_dir / "shadow_detector_severity_fit"
+            cmd = build_train_detector_severity_cmd(
+                args=args,
+                detector_data_dir=detector_data_dir,
+                predictor_ckpt=updated_predictor_src,
+                init_detector_ckpt=updated_detector_src,
+                detector_out_dir=detector_sev_dir,
+                seed=dataset_seed,
+                train_scene_count=int(args.shadow_detector_train_scene_count),
+                val_scene_count=int(args.shadow_detector_val_scene_count),
+                test_scene_count=int(args.shadow_detector_test_scene_count),
+            )
+            commands.append(run_command(cmd, log_dir=logs_dir, name="05_shadow_train_detector_severity", quiet=bool(args.quiet)))
+            updated_detector_src = detector_sev_dir / "best_predictor.ckpt"
+
+        if not updated_detector_src.exists():
+            raise FileNotFoundError(f"shadow detector checkpoint not found: {updated_detector_src}")
+        append_jsonl(run_log_path, {"time": now(), "type": "adapt_shadow", "state_idx": state_idx, "step": "train_detector", "ckpt": str(updated_detector_src)})
+        remove_dir(detector_data_dir, keep=bool(args.keep_adaptation_data), quiet=bool(args.quiet))
+
+    return updated_predictor_src, updated_detector_src, commands
 
 
 @torch.no_grad()
@@ -1551,11 +1660,15 @@ def build_argparser() -> argparse.ArgumentParser:
 
     # Event confidence gate and REJECT_SHADOW handling.
     ap.add_argument("--enable_event_confidence_gate", action=argparse.BooleanOptionalAction, default=True)
-    ap.add_argument("--event_min_drop_cos", type=float, default=0.85)
+    ap.add_argument("--event_min_avg_det_prob", type=float, default=0.99)
+    ap.add_argument("--event_min_drop_cos", type=float, default=0.95)
+    ap.add_argument("--event_min_flow_m3h", type=float, default=5.0)
+    ap.add_argument("--event_use_concentration_gate", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--event_min_dominant_component_ratio", type=float, default=0.6)
     ap.add_argument("--event_max_component_gap_m", type=float, default=400.0)
+    ap.add_argument("--candidate_component_max_endpoint_gap_m", type=float, default=1.0, help="candidate pipes with endpoint gap <= this on the full EPANET link graph are treated as connected for diagnostics")
     ap.add_argument("--reject_action", type=str, default="shadow", choices=["shadow", "none"])
-    ap.add_argument("--max_active_shadows", type=int, default=3)
+    ap.add_argument("--max_active_shadows", type=int, default=0, help="<=0 means unlimited active shadows")
     ap.add_argument("--shadow_post_check_det_prob_ratio", type=float, default=0.75)
     ap.add_argument("--shadow_normal_n_scenarios", type=int, default=100)
     ap.add_argument("--shadow_normal_duration_list", type=str, default="14d")
@@ -1565,6 +1678,13 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--shadow_samples_per_epoch", type=int, default=50000)
     ap.add_argument("--shadow_predictor_epochs", type=int, default=20)
     ap.add_argument("--shadow_predictor_lr", type=str, default="5e-5")
+    ap.add_argument("--shadow_adapt_detector", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--shadow_inc_new_per_pipe", type=int, default=5)
+    ap.add_argument("--shadow_inc_pre_list", type=str, default="6h")
+    ap.add_argument("--shadow_inc_post_list", type=str, default="12h")
+    ap.add_argument("--shadow_detector_train_scene_count", type=int, default=3)
+    ap.add_argument("--shadow_detector_val_scene_count", type=int, default=1)
+    ap.add_argument("--shadow_detector_test_scene_count", type=int, default=1)
 
     # Event-level evaluation.
     ap.add_argument("--event_match_radius_m", type=float, default=300.0)
@@ -1598,8 +1718,6 @@ def main() -> None:
         raise ValueError("--data_gen_num_workers must be positive")
     if int(args.topk) <= 0:
         raise ValueError("--topk must be positive")
-    if int(args.max_active_shadows) < 0:
-        raise ValueError("--max_active_shadows must be non-negative")
     set_seed(args.seed)
     scenario_dir = Path(args.scenario_dir)
     run_dir = Path(args.run_dir)
@@ -1772,22 +1890,36 @@ def main() -> None:
             candidate_df = load_candidate_scores(candidate_scores_csv)
             sel_row = selected_candidate_row(candidate_df, selected_pipe)
             drop_cos = safe_float(sel_row.get("drop_cos"), default=float("nan"))
-            conc = compute_candidate_concentration(candidate_scores_csv, top_m=int(args.topk), distance_oracle=distance_oracle)
+            event_flow_m3h, event_flow_source = infer_event_flow_m3h(calibrated_leak=new_leak, selected_row=sel_row, detector_event=detector_event)
+            avg_det_prob = float(pre_mean_det_prob)
+            conc = compute_candidate_concentration(
+                candidate_scores_csv,
+                top_m=int(args.topk),
+                distance_oracle=distance_oracle,
+                max_endpoint_gap_m=float(args.candidate_component_max_endpoint_gap_m),
+            )
             conc_pass = concentration_pass(
                 conc,
                 min_dominant_ratio=float(args.event_min_dominant_component_ratio),
                 max_component_gap_m=float(args.event_max_component_gap_m),
             )
+            prob_pass = bool(np.isfinite(avg_det_prob) and avg_det_prob >= float(args.event_min_avg_det_prob))
             drop_pass = bool(np.isfinite(drop_cos) and drop_cos >= float(args.event_min_drop_cos))
+            flow_pass = bool(np.isfinite(event_flow_m3h) and event_flow_m3h >= float(args.event_min_flow_m3h))
+            conc_gate_pass = bool(conc_pass) if bool(args.event_use_concentration_gate) else True
             if not bool(args.enable_event_confidence_gate):
                 gate_pass = True
                 gate_reason = "disabled"
             else:
-                gate_pass = bool(drop_pass and conc_pass)
+                gate_pass = bool(prob_pass and drop_pass and flow_pass and conc_gate_pass)
                 reasons = []
+                if not prob_pass:
+                    reasons.append("low_avg_det_prob")
                 if not drop_pass:
                     reasons.append("low_drop_cos")
-                if not conc_pass:
+                if not flow_pass:
+                    reasons.append("low_event_flow_m3h")
+                if bool(args.event_use_concentration_gate) and not conc_pass:
                     reasons.append("nonconcentrated_candidates")
                 gate_reason = ",".join(reasons) if reasons else "pass"
 
@@ -1795,9 +1927,17 @@ def main() -> None:
                 "confidence_gate_enabled": bool(args.enable_event_confidence_gate),
                 "confidence_gate_pass": bool(gate_pass),
                 "confidence_gate_reason": gate_reason,
+                "avg_det_prob": float(avg_det_prob),
+                "avg_det_prob_pass": bool(prob_pass),
+                "event_min_avg_det_prob": float(args.event_min_avg_det_prob),
                 "drop_cos": float(drop_cos),
                 "drop_cos_pass": bool(drop_pass),
                 "event_min_drop_cos": float(args.event_min_drop_cos),
+                "event_flow_m3h": float(event_flow_m3h),
+                "event_flow_source": str(event_flow_source),
+                "event_flow_pass": bool(flow_pass),
+                "event_min_flow_m3h": float(args.event_min_flow_m3h),
+                "event_use_concentration_gate": bool(args.event_use_concentration_gate),
                 "candidate_concentration_pass": bool(conc_pass),
                 "event_min_dominant_component_ratio": float(args.event_min_dominant_component_ratio),
                 "event_max_component_gap_m": float(args.event_max_component_gap_m),
@@ -1932,17 +2072,18 @@ def main() -> None:
                         state_idx = state_update_idx
                         shadow_state_json = event_dir / "shadow_state_candidate.json"
                         save_json(shadow_state_json, shadow_state)
-                        predictor_tmp_ckpt, shadow_commands = adapt_after_shadow(
+                        predictor_tmp_ckpt, detector_tmp_ckpt, shadow_commands = adapt_after_shadow(
                             args=args,
                             run_log_path=run_log_path,
                             event_dir=event_dir,
                             state_idx=state_idx,
                             state_json=shadow_state_json,
                             current_predictor_ckpt=current_predictor_ckpt,
+                            current_detector_ckpt=current_detector_ckpt,
                             dataset_seed=dataset_seed,
                         )
                         commands.extend(shadow_commands)
-                        post_info = post_check_shadow_predictor(
+                        post_info_predictor_only = post_check_shadow_predictor(
                             args=args,
                             predictor_ckpt=predictor_tmp_ckpt,
                             detector=detector,
@@ -1954,6 +2095,45 @@ def main() -> None:
                             pipe_ids_in_order=pipe_ids_in_order,
                             device=device,
                         )
+                        post_info = {
+                            "post_check_mode": "predictor_only",
+                            "post_aggregation_n_windows": post_info_predictor_only.get("post_aggregation_n_windows"),
+                            "post_mean_det_prob": post_info_predictor_only.get("post_mean_det_prob"),
+                            "post_max_det_prob": post_info_predictor_only.get("post_max_det_prob"),
+                            "post_mean_det_prob_predictor_only": post_info_predictor_only.get("post_mean_det_prob"),
+                            "post_max_det_prob_predictor_only": post_info_predictor_only.get("post_max_det_prob"),
+                        }
+                        candidate_detector: Optional[LeakDetector] = None
+                        if detector_tmp_ckpt is not None:
+                            candidate_detector, _tmp_dckpt, candidate_pipe_ids = load_detector(
+                                detector_tmp_ckpt,
+                                args.inp_path,
+                                sensor_ids=expected_sensor_ids,
+                                device=device,
+                                args=args,
+                            )
+                            if list(candidate_pipe_ids) != expected_pipe_ids:
+                                raise ValueError("shadow detector pipe_ids_in_order differ from the initial detector pipe_ids_in_order")
+                            post_info_with_detector = post_check_shadow_predictor(
+                                args=args,
+                                predictor_ckpt=predictor_tmp_ckpt,
+                                detector=candidate_detector,
+                                obs_phys=obs_phys,
+                                time_feat=time_feat,
+                                timestamps=timestamps,
+                                agg_start=agg_start,
+                                agg_end=agg_end,
+                                pipe_ids_in_order=pipe_ids_in_order,
+                                device=device,
+                            )
+                            post_info.update({
+                                "post_check_mode": "predictor_and_detector",
+                                "post_mean_det_prob": post_info_with_detector.get("post_mean_det_prob"),
+                                "post_max_det_prob": post_info_with_detector.get("post_max_det_prob"),
+                                "post_mean_det_prob_with_detector": post_info_with_detector.get("post_mean_det_prob"),
+                                "post_max_det_prob_with_detector": post_info_with_detector.get("post_max_det_prob"),
+                                "shadow_detector_candidate_ckpt": str(detector_tmp_ckpt),
+                            })
                         shadow_record.update(post_info)
                         post_mean = safe_float(post_info.get("post_mean_det_prob"), default=float("nan"))
                         promoted_shadow = bool(np.isfinite(pre_mean_det_prob) and np.isfinite(post_mean) and post_mean <= pre_mean_det_prob * float(args.shadow_post_check_det_prob_ratio))
@@ -1964,6 +2144,8 @@ def main() -> None:
                             save_json(promoted_state_json, shadow_state)
                             current_state_json = promoted_state_json
                             current_predictor_ckpt = copy_file(predictor_tmp_ckpt, ckpt_dir / f"predictor_{state_idx:03d}.pt")
+                            if detector_tmp_ckpt is not None:
+                                current_detector_ckpt = copy_file(detector_tmp_ckpt, ckpt_dir / f"detector_{state_idx:03d}.ckpt")
                             shadow_record["state_json"] = str(current_state_json)
                             shadow_record["predictor_ckpt"] = str(current_predictor_ckpt)
                             shadow_record["detector_ckpt"] = str(current_detector_ckpt)
@@ -1972,6 +2154,8 @@ def main() -> None:
                             state_update_idx -= 1
                             shadow_record["shadow_state_candidate_json"] = str(shadow_state_json)
                             shadow_record["shadow_predictor_candidate_ckpt"] = str(predictor_tmp_ckpt)
+                            if detector_tmp_ckpt is not None:
+                                shadow_record["shadow_detector_candidate_ckpt"] = str(detector_tmp_ckpt)
                     else:
                         shadow_record["shadow_post_check_pass"] = False
                 else:

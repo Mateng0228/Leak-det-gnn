@@ -101,24 +101,21 @@
 
 
 
-# python -u scripts/run_pipeline.py \
-#   --scenario_dir data/simulate/L-TOWN-A/pipeline/l4_i1d \
-#   --config configs/sim_LTA.yaml \
-#   --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
-#   --run_dir results/Pipeline/l4_i1d \
-#   --init_predictor_ckpt results/L-TOWN-A/predictor_normal.pt \
-#   --init_detector_ckpt results/L-TOWN-A/detector_normal.ckpt \
-#   --trigger_window_count 8 --trigger_min_hits 6 --event_aggregation_duration 3h --cooldown_duration 3h \
-#   --event_min_drop_cos 0.85 --event_min_dominant_component_ratio 0.5 --event_max_component_gap_m 600 \
-#   --max_active_shadows 100 --shadow_post_check_det_prob_ratio 0.75 \
-#   --data_gen_num_workers 36 \
-#   --seed 42
+python -u scripts/run_pipeline.py \
+  --scenario_dir data/simulate/L-TOWN-A/pipeline/l4_i1d \
+  --config configs/sim_LTA.yaml \
+  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+  --run_dir results/Pipeline/l4_i1d \
+  --init_predictor_ckpt results/L-TOWN-A/predictor_normal.pt \
+  --init_detector_ckpt results/L-TOWN-A/detector_normal.ckpt \
+  --trigger_window_count 8 --trigger_min_hits 6 --event_aggregation_duration 3h --cooldown_duration 3h \
+  --event_min_avg_det_prob 0.99 --event_min_drop_cos 0.95 --event_min_flow_m3h 5.0 \
+  --shadow_post_check_det_prob_ratio 0.75 \
+  --shadow_normal_n_scenarios 200 --shadow_train_scene_count 160 --shadow_val_scene_count 20 --shadow_test_scene_count 20 \
+  --shadow_samples_per_epoch 100000 --shadow_predictor_epochs 30 \
+  --shadow_inc_new_per_pipe 8 --shadow_inc_pre_list 12h --shadow_inc_post_list 24h \
+  --shadow_detector_train_scene_count 5 --shadow_detector_val_scene_count 2 --shadow_detector_test_scene_count 1 \
+  --data_gen_num_workers 36 \
+  --seed 42
 
-# p861 p850 --show-labels tests/candidates.txt
-python tests/viz_pipe_distance.py \
-  --inp data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
-  --anchor p368 \
-  --candidates-file results/Pipeline/l4_i1d/events/event_012/detector_event.json \
-  --distance-mode centerline  \
-  --out tests/anchor_candidates.png \
 
