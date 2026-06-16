@@ -101,21 +101,74 @@
 
 
 
-python -u scripts/run_pipeline.py \
-  --scenario_dir data/simulate/L-TOWN-A/pipeline/l4_i1d \
-  --config configs/sim_LTA.yaml \
-  --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
-  --run_dir results/Pipeline/l4_i1d \
-  --init_predictor_ckpt results/L-TOWN-A/predictor_normal.pt \
-  --init_detector_ckpt results/L-TOWN-A/detector_normal.ckpt \
-  --trigger_window_count 8 --trigger_min_hits 6 --event_aggregation_duration 3h --cooldown_duration 3h \
-  --event_min_avg_det_prob 0.99 --event_min_drop_cos 0.95 --event_min_flow_m3h 5.0 \
-  --shadow_post_check_det_prob_ratio 0.75 \
-  --shadow_normal_n_scenarios 200 --shadow_train_scene_count 160 --shadow_val_scene_count 20 --shadow_test_scene_count 20 \
-  --shadow_samples_per_epoch 100000 --shadow_predictor_epochs 30 \
-  --shadow_inc_new_per_pipe 8 --shadow_inc_pre_list 12h --shadow_inc_post_list 24h \
-  --shadow_detector_train_scene_count 5 --shadow_detector_val_scene_count 2 --shadow_detector_test_scene_count 1 \
-  --data_gen_num_workers 36 \
-  --seed 42
+# python -u scripts/run_pipeline.py \
+#   --scenario_dir data/simulate/L-TOWN-A/pipeline/l4_i1d \
+#   --config configs/sim_LTA.yaml \
+#   --inp_path data/raw/L-TOWN-A/L-TOWN_AreaA.inp \
+#   --run_dir results/Pipeline/l4_i1d \
+#   --init_predictor_ckpt results/L-TOWN-A/predictor_normal.pt \
+#   --init_detector_ckpt results/L-TOWN-A/detector_normal.ckpt \
+#   --det_threshold 0.5 --trigger_window_count 8 --trigger_min_hits 6 --event_aggregation_duration 3h --cooldown_duration 3h \
+#   --event_min_avg_det_prob 0.95 --event_min_drop_cos 0.95 --event_min_flow_m3h 5.0 \
+#   --shadow_post_check_det_prob_ratio 0.75 \
+#   --shadow_normal_n_scenarios 200 --shadow_train_scene_count 160 --shadow_val_scene_count 20 --shadow_test_scene_count 20 \
+#   --shadow_samples_per_epoch 100000 --shadow_predictor_epochs 30 \
+#   --shadow_inc_new_per_pipe 8 --shadow_inc_pre_list 12h --shadow_inc_post_list 24h \
+#   --shadow_detector_train_scene_count 5 --shadow_detector_val_scene_count 2 --shadow_detector_test_scene_count 1 \
+#   --data_gen_num_workers 36 \
+#   --seed 42
 
 
+# python -u src/data_gen/normal_generation.py \
+#   --config configs/sim_L-TOWN.yaml \
+#   --output_root data/simulate/L-TOWN/normal/normal_200x14d \
+#   --n_scenarios 200 --duration_list 14d \
+#   --num_workers 20 \
+#   --groups_per_shard 100 \
+#   --seed 42  
+# python -u src/data_gen/leak_generation.py \
+#   --config configs/sim_L-TOWN.yaml \
+#   --output_root data/simulate/L-TOWN/leakage/single_sc36 \
+#   --seed 101 \
+#   --abrupt_per_pipe 36 \
+#   --pre_list 12h --post_list 24h \
+#   --groups_per_shard 5000 \
+#   --num_workers 28
+
+
+# python -u scripts/train_lightweight_predictor.py \
+#   --data_path data/simulate/L-TOWN/normal/normal_200x14d \
+#   --inp_path data/raw/L-TOWN/L-TOWN.inp \
+#   --target_areas "Area A,Area B" \
+#   --train_scene_count 160 --val_scene_count 20 --test_scene_count 20 \
+#   --sampling_mode epoch_random --samples_per_epoch 100000 --eval_stride 4 \
+#   --loss_type mse \
+#   --best_metric rmse \
+#   --save_dir results/L-TOWN --best_suffix ab \
+#   --epochs 10 --seed 42 --log_every 100
+# python -u scripts/train_detector.py \
+#   --data_root data/simulate/L-TOWN/leakage/single_sc36 \
+#   --predictor_ckpt results/L-TOWN/best_ab.pt \
+#   --inp_path data/raw/L-TOWN/L-TOWN.inp \
+#   --out_dir results/L-TOWN \
+#   --residual_sources predictor --precompute_predictor \
+#   --train_scene_count 24 --val_scene_count 6 --test_scene_count 6 --leak_samples_per_scene 30 --noleak_samples_per_scene 15 \
+#   --target_areas "Area A,Area B" --external_pipe_count -1 --external_pipe_sampling_mode random --external_samples_per_scene 15 \
+#   --det_weight 1.0 --loc_weight 1.0 --severity_weight 0.5 \
+#   --eval_stride 8 --test_stride 8 \
+#   --select_metric success_at_300 --eval_by_area \
+#   --epochs 10 --seed 42 --log_every 500
+
+
+python -u scripts/train_detector.py \
+  --data_root data/simulate/L-TOWN/leakage/single_sc36 \
+  --predictor_ckpt results/L-TOWN/best_c.pt \
+  --inp_path data/raw/L-TOWN/L-TOWN.inp \
+  --out_dir results/L-TOWN \
+  --residual_sources predictor --precompute_predictor \
+  --train_scene_count 24 --val_scene_count 6 --test_scene_count 6 --leak_samples_per_scene 30 --noleak_samples_per_scene 15 \
+  --target_areas "Area C" --external_pipe_count 30 --external_pipe_sampling_mode distance --external_samples_per_scene 10 \
+  --det_weight 1.0 --loc_weight 1.0 --severity_weight 0.5 \
+  --eval_stride 8 --test_stride 8 \
+  --select_metric success_at_300 --eval_by_area \
+  --epochs 5 --seed 42 --log_every 200

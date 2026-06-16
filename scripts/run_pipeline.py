@@ -2083,29 +2083,11 @@ def main() -> None:
                             dataset_seed=dataset_seed,
                         )
                         commands.extend(shadow_commands)
-                        post_info_predictor_only = post_check_shadow_predictor(
-                            args=args,
-                            predictor_ckpt=predictor_tmp_ckpt,
-                            detector=detector,
-                            obs_phys=obs_phys,
-                            time_feat=time_feat,
-                            timestamps=timestamps,
-                            agg_start=agg_start,
-                            agg_end=agg_end,
-                            pipe_ids_in_order=pipe_ids_in_order,
-                            device=device,
-                        )
-                        post_info = {
-                            "post_check_mode": "predictor_only",
-                            "post_aggregation_n_windows": post_info_predictor_only.get("post_aggregation_n_windows"),
-                            "post_mean_det_prob": post_info_predictor_only.get("post_mean_det_prob"),
-                            "post_max_det_prob": post_info_predictor_only.get("post_max_det_prob"),
-                            "post_mean_det_prob_predictor_only": post_info_predictor_only.get("post_mean_det_prob"),
-                            "post_max_det_prob_predictor_only": post_info_predictor_only.get("post_max_det_prob"),
-                        }
-                        candidate_detector: Optional[LeakDetector] = None
+                        # Unified post-check: evaluate the candidate model state that would be promoted if the shadow passes.
+                        post_detector = detector
+                        post_check_mode = "predictor_only"
                         if detector_tmp_ckpt is not None:
-                            candidate_detector, _tmp_dckpt, candidate_pipe_ids = load_detector(
+                            post_detector, _tmp_dckpt, candidate_pipe_ids = load_detector(
                                 detector_tmp_ckpt,
                                 args.inp_path,
                                 sensor_ids=expected_sensor_ids,
@@ -2114,26 +2096,23 @@ def main() -> None:
                             )
                             if list(candidate_pipe_ids) != expected_pipe_ids:
                                 raise ValueError("shadow detector pipe_ids_in_order differ from the initial detector pipe_ids_in_order")
-                            post_info_with_detector = post_check_shadow_predictor(
-                                args=args,
-                                predictor_ckpt=predictor_tmp_ckpt,
-                                detector=candidate_detector,
-                                obs_phys=obs_phys,
-                                time_feat=time_feat,
-                                timestamps=timestamps,
-                                agg_start=agg_start,
-                                agg_end=agg_end,
-                                pipe_ids_in_order=pipe_ids_in_order,
-                                device=device,
-                            )
-                            post_info.update({
-                                "post_check_mode": "predictor_and_detector",
-                                "post_mean_det_prob": post_info_with_detector.get("post_mean_det_prob"),
-                                "post_max_det_prob": post_info_with_detector.get("post_max_det_prob"),
-                                "post_mean_det_prob_with_detector": post_info_with_detector.get("post_mean_det_prob"),
-                                "post_max_det_prob_with_detector": post_info_with_detector.get("post_max_det_prob"),
-                                "shadow_detector_candidate_ckpt": str(detector_tmp_ckpt),
-                            })
+                            post_check_mode = "predictor_and_detector"
+
+                        post_info = post_check_shadow_predictor(
+                            args=args,
+                            predictor_ckpt=predictor_tmp_ckpt,
+                            detector=post_detector,
+                            obs_phys=obs_phys,
+                            time_feat=time_feat,
+                            timestamps=timestamps,
+                            agg_start=agg_start,
+                            agg_end=agg_end,
+                            pipe_ids_in_order=pipe_ids_in_order,
+                            device=device,
+                        )
+                        post_info.update({"post_check_mode": post_check_mode})
+                        if detector_tmp_ckpt is not None:
+                            post_info["shadow_detector_candidate_ckpt"] = str(detector_tmp_ckpt)
                         shadow_record.update(post_info)
                         post_mean = safe_float(post_info.get("post_mean_det_prob"), default=float("nan"))
                         promoted_shadow = bool(np.isfinite(pre_mean_det_prob) and np.isfinite(post_mean) and post_mean <= pre_mean_det_prob * float(args.shadow_post_check_det_prob_ratio))

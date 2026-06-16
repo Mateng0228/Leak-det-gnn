@@ -598,23 +598,23 @@ if __name__ == "__main__":
     import time
     from datetime import datetime, timedelta
     
-    cfg = SimConfig.from_yaml("configs/sim_LTA.yaml")
-    start_datetime, peak_datetime, end_datetime = datetime(2018, 1, 2), datetime(2018, 1, 2), datetime(2018, 1, 9)
+    cfg = SimConfig.from_yaml("configs/sim_L-TOWN.yaml")
+    start_datetime, peak_datetime, end_datetime = datetime(2019, 1, 1), datetime(2019, 1, 1), datetime(2019, 1, 8)
     
     scenario = LeakScenario(
         scenario_id="p193_single",
         start_datetime=start_datetime.strftime("%Y-%m-%d %H:%M"),
         duration_days=(end_datetime - start_datetime).days,
         leak_records=[
-            LeakRecord(
-                leak_id="1",
-                pipe_id="p193",
-                leak_type="incipient",
-                start_datetime=start_datetime.strftime("%Y-%m-%d %H:%M"),
-                peak_datetime=peak_datetime.strftime("%Y-%m-%d %H:%M"),
-                end_datetime=end_datetime.strftime("%Y-%m-%d %H:%M"),
-                leak_diameter_m=0.01239,
-            )
+            # LeakRecord(
+            #     leak_id="1",
+            #     pipe_id="p193",
+            #     leak_type="incipient",
+            #     start_datetime=start_datetime.strftime("%Y-%m-%d %H:%M"),
+            #     peak_datetime=peak_datetime.strftime("%Y-%m-%d %H:%M"),
+            #     end_datetime=end_datetime.strftime("%Y-%m-%d %H:%M"),
+            #     leak_diameter_m=0.01239,
+            # )
         ],
     )
     
@@ -623,32 +623,6 @@ if __name__ == "__main__":
     ex.run_scenario(scenario, ramp_update_minutes=15)
     end = time.time()
     print("运行时间：", end - start, "秒")
-    
-    # import matplotlib.pyplot as plt
-    # import matplotlib.dates as mdates
-    # leak_df = pd.read_csv("data/simulate/L-TOWN-A/p193_single/leak_flow_m3h.csv", parse_dates=["datetime"], index_col=["datetime"], dtype=float)
-    # vals = leak_df.loc[
-    #     "2019-05-18 00:00:00":"2019-06-09 00:00:00",
-    #     "p193"
-    # ]
-    # fig, ax = plt.subplots(figsize=(10, 4), dpi=150)
-
-    # ax.plot(vals.index, vals.values, linewidth=2)
-    # ax.set_title("Leak flow p193")
-    # ax.set_xlabel("Time")
-    # ax.set_ylabel("Flow")
-
-    # # 关键：更智能的日期刻度（自动选取合适的间隔）
-    # locator = mdates.AutoDateLocator(minticks=5, maxticks=8)
-    # formatter = mdates.ConciseDateFormatter(locator)
-    # ax.xaxis.set_major_locator(locator)
-    # ax.xaxis.set_major_formatter(formatter)
-
-    # ax.grid(True, alpha=0.3)
-    # fig.tight_layout()
-
-    # fig.savefig("test.png", dpi=300, bbox_inches="tight")
-    # plt.close(fig)
     
     
     

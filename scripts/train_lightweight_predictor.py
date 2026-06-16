@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import random
+import re
 from datetime import datetime
 from collections import defaultdict
 from pathlib import Path
@@ -72,6 +73,118 @@ def best_checkpoint_name(best_suffix: str) -> str:
     if suffix.startswith("best_"):
         return f"{suffix}.pt"
     return f"best_{suffix}.pt"
+
+
+
+
+# -----------------------------------------------------------------------------
+# INP area helpers for regional predictor training
+# -----------------------------------------------------------------------------
+def _clean_epanet_id(token: str) -> str:
+    return str(token).strip().strip('"').strip("'")
+
+
+def _normalize_area_label(area: str) -> str:
+    text = str(area).strip()
+    if not text:
+        return ""
+    m = re.search(r"\bArea\s+(.+)\Z", text, flags=re.IGNORECASE)
+    if m:
+        suffix = m.group(1).strip()
+    else:
+        suffix = text
+    return f"Area {suffix}".strip()
+
+
+def _parse_target_areas(text: str) -> List[str]:
+    if not str(text or "").strip():
+        return []
+    out: List[str] = []
+    seen: set[str] = set()
+    for part in str(text).split(","):
+        area = _normalize_area_label(part)
+        if not area:
+            continue
+        key = area.lower()
+        if key not in seen:
+            out.append(area)
+            seen.add(key)
+    return out
+
+
+def _extract_area_from_comment(raw_line: str) -> Optional[str]:
+    if ";" not in raw_line:
+        return None
+    comment = raw_line.split(";", 1)[1]
+    matches = re.findall(r"\bArea\s+[A-Za-z0-9_\-]+\b", comment, flags=re.IGNORECASE)
+    if not matches:
+        return None
+    return _normalize_area_label(matches[-1])
+
+
+def load_node_areas_from_inp(inp_path: str | Path) -> Dict[str, str]:
+    """
+    Parse node_id -> Area label from EPANET INP comments.
+    The expected inp file should annotate node lines with comments such as ``; ... ; Area C``.
+    """
+    node_sections = {"JUNCTIONS", "RESERVOIRS", "TANKS"}
+    node_area: Dict[str, str] = {}
+    current_section: Optional[str] = None
+    with Path(inp_path).open("r", encoding="utf-8") as f:
+        for raw in f:
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            data_part = raw.split(";", 1)[0].strip()
+            if data_part.startswith("[") and data_part.endswith("]"):
+                current_section = data_part[1:-1].strip().upper()
+                continue
+            if current_section not in node_sections:
+                continue
+            if not data_part:
+                continue
+            toks = data_part.split()
+            if not toks:
+                continue
+            area = _extract_area_from_comment(raw)
+            if area is None:
+                continue
+            node_id = _clean_epanet_id(toks[0])
+            if node_id:
+                node_area[node_id] = area
+    return node_area
+
+
+def filter_sensor_ids_by_area(sensor_ids: Sequence[str], node_area: Dict[str, str], target_areas: Sequence[str]) -> Tuple[List[str], Dict[str, Any]]:
+    """Return target-area sensor ids, preserving the original HDF5 order."""
+    wanted = {_normalize_area_label(a).lower() for a in target_areas if str(a).strip()}
+    area_by_exact = {str(k): str(v) for k, v in node_area.items()}
+    area_by_lower = {str(k).lower(): str(v) for k, v in node_area.items()}
+
+    selected: List[str] = []
+    missing_area: List[str] = []
+    area_counts: Dict[str, int] = defaultdict(int)
+    for sid_obj in sensor_ids:
+        sid = str(sid_obj)
+        area = area_by_exact.get(sid)
+        if area is None:
+            area = area_by_lower.get(sid.lower())
+        if area is None:
+            missing_area.append(sid)
+            continue
+        area_norm = _normalize_area_label(area)
+        area_counts[area_norm] += 1
+        if area_norm.lower() in wanted:
+            selected.append(sid)
+
+    debug = {
+        "target_areas": [_normalize_area_label(a) for a in target_areas],
+        "num_all_sensors": int(len(sensor_ids)),
+        "num_selected_sensors": int(len(selected)),
+        "area_sensor_counts": dict(sorted(area_counts.items())),
+        "missing_area_sensors": missing_area,
+    }
+    return selected, debug
 
 
 # -----------------------------------------------------------------------------
@@ -410,6 +523,7 @@ def save_checkpoint(
     standardizer_std: Optional[np.ndarray],
     model_config: Dict[str, Any],
     best_metric_name: str = "",
+    region_config: Optional[Dict[str, Any]] = None,
 ) -> None:
     path = Path(path)
     ensure_dir(path.parent)
@@ -424,6 +538,7 @@ def save_checkpoint(
         "standardizer_mean": None if standardizer_mean is None else np.asarray(standardizer_mean, dtype=np.float32),
         "standardizer_std": None if standardizer_std is None else np.asarray(standardizer_std, dtype=np.float32),
         "model_config": dict(model_config),
+        "region_config": None if region_config is None else dict(region_config),
     }
     torch.save(ckpt, str(path))
 
@@ -436,6 +551,8 @@ def build_argparser() -> argparse.ArgumentParser:
 
     # Data.
     p.add_argument("--data_path", type=str, required=True, help="Predictor dataset directory containing manifest.jsonl and HDF5 shards.")
+    p.add_argument("--inp_path", type=str, default="", help="EPANET INP path. Required when --target_areas is set.")
+    p.add_argument("--target_areas", type=str, default="", help="Comma-separated Area labels for regional predictor training, e.g. 'Area A,Area B' or 'Area C'. Empty keeps all sensors.")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--input_source", type=str, default="observed", choices=["observed", "observed_gt"])
     p.add_argument("--target_source", type=str, default="observed_gt", choices=["observed", "observed_gt"])
@@ -497,6 +614,34 @@ def main() -> None:
     if not data_path.is_dir():
         raise ValueError(f"First version expects --data_path to be a predictor dataset directory, got: {data_path}")
 
+    rows = _manifest_rows_with_root(data_path, manifest_name)
+    all_sensor_ids = _infer_sensor_ids_from_predictor_rows(rows)
+    log_print(f"[data] inferred {len(all_sensor_ids)} sensor ids from {data_path}", quiet=args.quiet)
+
+    target_areas = _parse_target_areas(args.target_areas)
+    region_debug: Optional[Dict[str, Any]] = None
+    regional_sensor_ids: Optional[List[str]] = None
+    if target_areas:
+        if not str(args.inp_path or "").strip():
+            raise ValueError("--inp_path is required when --target_areas is set")
+        node_area = load_node_areas_from_inp(args.inp_path)
+        if not node_area:
+            raise ValueError(f"No node Area annotations were parsed from INP: {args.inp_path}")
+        regional_sensor_ids, region_debug = filter_sensor_ids_by_area(all_sensor_ids, node_area, target_areas)
+        if not regional_sensor_ids:
+            raise ValueError(
+                f"No sensors matched target_areas={target_areas}. "
+                f"Available area_sensor_counts={region_debug.get('area_sensor_counts') if region_debug else {}}"
+            )
+        missing = region_debug.get("missing_area_sensors", []) if region_debug else []
+        log_print(
+            f"[region] target_areas={target_areas} selected_sensors={len(regional_sensor_ids)}/{len(all_sensor_ids)} "
+            f"area_counts={region_debug.get('area_sensor_counts') if region_debug else {}}",
+            quiet=args.quiet,
+        )
+        if missing:
+            log_print(f"[region][WARN] sensors without parsed Area annotations: {missing[:10]} count={len(missing)}", quiet=args.quiet)
+
     ckpt: Optional[Dict[str, Any]] = None
     ckpt_model_config: Optional[Dict[str, Any]] = None
     checkpoint_has_standardizer = False
@@ -508,11 +653,15 @@ def main() -> None:
             raise KeyError("Checkpoint must contain 'model_config' for strict lightweight predictor loading")
         sensor_ids = [str(s) for s in ckpt["sensor_ids"]]
         ckpt_model_config = dict(ckpt["model_config"])
+        if regional_sensor_ids is not None and sensor_ids != regional_sensor_ids:
+            raise ValueError(
+                "Checkpoint sensor_ids do not match --target_areas selection. "
+                "Regional predictor checkpoints must use the same regional sensor set; "
+                "initializing a regional predictor directly from a full predictor checkpoint is not supported by this script."
+            )
         log_print(f"[checkpoint] using sensor_ids, model_config, and standardizer convention from {args.checkpoint}", quiet=args.quiet)
     else:
-        rows = _manifest_rows_with_root(data_path, manifest_name)
-        sensor_ids = _infer_sensor_ids_from_predictor_rows(rows)
-        log_print(f"[data] inferred {len(sensor_ids)} sensor ids from {data_path}", quiet=args.quiet)
+        sensor_ids = list(regional_sensor_ids) if regional_sensor_ids is not None else list(all_sensor_ids)
 
     std_mean: Optional[np.ndarray] = None
     std_std: Optional[np.ndarray] = None
@@ -537,6 +686,19 @@ def main() -> None:
             raise ValueError("Internal sensor id mismatch while computing standardizer")
         log_print(f"[standardizer] computed from {data_path} using observed_gt fallback observed", quiet=args.quiet)
     standardizer = SensorStandardizer(mean=std_mean, std=std_std)
+    region_config: Optional[Dict[str, Any]] = None
+    if target_areas:
+        region_config = {
+            "enabled": True,
+            "target_areas": target_areas,
+            "inp_path": str(args.inp_path),
+            "num_all_sensors": int(len(all_sensor_ids)),
+            "num_selected_sensors": int(len(sensor_ids)),
+            "area_sensor_counts": {} if region_debug is None else dict(region_debug.get("area_sensor_counts", {})),
+            "missing_area_sensors": [] if region_debug is None else list(region_debug.get("missing_area_sensors", [])),
+        }
+    else:
+        region_config = {"enabled": False, "target_areas": [], "inp_path": str(args.inp_path or "")}
 
     corpus = PredictorScenarioCorpus.from_manifest(data_path, manifest_name=manifest_name, sensor_ids=sensor_ids, standardizer=standardizer)
     num_scenes = len(corpus.scene_ids)
@@ -607,6 +769,8 @@ def main() -> None:
     run_cfg = vars(args).copy()
     run_cfg.update({
         "sensor_ids": sensor_ids,
+        "all_sensor_count": int(len(all_sensor_ids)),
+        "region_config": region_config,
         "sampling": {
             "sampling_mode": args.sampling_mode,
             "samples_per_scene": int(args.samples_per_scene),
@@ -663,6 +827,7 @@ def main() -> None:
             standardizer_std=std_std,
             model_config=model_config,
             best_metric_name=args.best_metric,
+            region_config=region_config,
         )
         if monitor < best_metric:
             best_metric = float(monitor)
@@ -676,6 +841,7 @@ def main() -> None:
                 standardizer_std=std_std,
                 model_config=model_config,
                 best_metric_name=args.best_metric,
+                region_config=region_config,
             )
 
     if test_loader is not None:

@@ -5,6 +5,7 @@ import argparse
 import json
 import math
 import random
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -109,6 +110,351 @@ def load_pipe_ids_from_inp(inp_path: str | Path) -> List[str]:
     if not pipe_ids:
         raise ValueError(f"No pipe ids found in [PIPES] section: {inp_path}")
     return pipe_ids
+
+
+def _extract_area_from_comment(comment: str) -> Optional[str]:
+    """Extract the last Area token from an EPANET inline comment.
+
+    L-TOWN comments often look like:
+        ... ; AMR & PRESSURE SENSOR ; Area C
+    The last semicolon-separated comment field is normally the area, but the
+    regex fallback keeps the parser tolerant to small comment-format changes.
+    """
+    if not comment:
+        return None
+
+    comment_fields = [p.strip() for p in str(comment).split(";") if p.strip()]
+    for field in reversed(comment_fields):
+        m = re.search(r"\bArea\s+([A-Za-z0-9_-]+)\b", field, flags=re.IGNORECASE)
+        if m:
+            return f"Area {m.group(1).upper()}"
+
+    matches = re.findall(r"\bArea\s+([A-Za-z0-9_-]+)\b", str(comment), flags=re.IGNORECASE)
+    if matches:
+        return f"Area {matches[-1].upper()}"
+    return None
+
+
+def load_pipe_area_map_from_inp(inp_path: str | Path) -> Dict[str, str]:
+    """Read pipe -> area labels from an EPANET INP file.
+
+    Priority:
+      1) [PIPES] inline comment area, because detector labels are pipe-level.
+      2) Endpoint node area fallback if the two endpoints have the same area.
+      3) Boundary if endpoint areas disagree.
+      4) Unknown if no reliable area can be inferred.
+    """
+    pipe_area: Dict[str, str] = {}
+    pipe_endpoints: Dict[str, Tuple[str, str]] = {}
+    node_area: Dict[str, str] = {}
+    current_section: Optional[str] = None
+    node_sections = {"JUNCTIONS", "RESERVOIRS", "TANKS"}
+
+    with Path(inp_path).open("r", encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            line_no_comment = raw.split(";", 1)[0].strip()
+            if line_no_comment.startswith("[") and line_no_comment.endswith("]"):
+                current_section = line_no_comment[1:-1].strip().upper()
+                continue
+            if not line_no_comment:
+                continue
+
+            comment = raw.split(";", 1)[1] if ";" in raw else ""
+            area = _extract_area_from_comment(comment)
+            toks = line_no_comment.split()
+            if not toks:
+                continue
+
+            if current_section in node_sections:
+                if area is not None:
+                    node_area[str(toks[0])] = area
+            elif current_section == "PIPES":
+                pipe_id = str(toks[0])
+                if len(toks) >= 3:
+                    pipe_endpoints[pipe_id] = (str(toks[1]), str(toks[2]))
+                if area is not None:
+                    pipe_area[pipe_id] = area
+
+    for pipe_id, (u, v) in pipe_endpoints.items():
+        if pipe_id in pipe_area:
+            continue
+        au = node_area.get(u)
+        av = node_area.get(v)
+        if au is not None and av is not None:
+            pipe_area[pipe_id] = au if au == av else "Boundary"
+        else:
+            pipe_area[pipe_id] = "Unknown"
+
+    return pipe_area
+
+
+def make_pipe_label_to_area(pipe_ids_in_order: Sequence[str], pipe_area_map: Dict[str, str]) -> List[str]:
+    return [str(pipe_area_map.get(str(pid), "Unknown")) for pid in pipe_ids_in_order]
+
+
+def parse_area_list(value: str) -> List[str]:
+    """Parse comma-separated Area labels into canonical strings like 'Area A'."""
+    text = str(value or "").strip()
+    if not text:
+        return []
+    out: List[str] = []
+    seen = set()
+    for part in text.split(","):
+        raw = part.strip()
+        if not raw:
+            continue
+        m = re.search(r"\bArea\s+([A-Za-z0-9_-]+)\b", raw, flags=re.IGNORECASE)
+        area = f"Area {m.group(1).upper()}" if m else raw
+        if area not in seen:
+            out.append(area)
+            seen.add(area)
+    return out
+
+
+def _distance_weighted_sample_without_replacement(items: Sequence[str], distances: Sequence[float], k: int, seed: int) -> List[str]:
+    """Sample k items without replacement using exp(-d / median(d)) weights."""
+    items = [str(x) for x in items]
+    k = int(k)
+    if k <= 0 or not items:
+        return []
+    if k >= len(items):
+        return list(items)
+
+    d = np.asarray([float(x) for x in distances], dtype=np.float64)
+    finite = np.isfinite(d)
+    if not finite.any():
+        rng = np.random.default_rng(int(seed))
+        idx = rng.choice(len(items), size=k, replace=False)
+        return [items[int(i)] for i in idx.tolist()]
+
+    max_finite = float(np.max(d[finite]))
+    d[~finite] = max_finite * 10.0 + 1.0
+    positive = d[d > 0]
+    tau = float(np.median(positive)) if positive.size > 0 else float(np.median(d))
+    if not math.isfinite(tau) or tau <= 0:
+        tau = max(float(np.mean(d)), 1.0)
+    w = np.exp(-d / tau)
+    w = np.asarray(w, dtype=np.float64)
+    if not np.isfinite(w).all() or float(w.sum()) <= 0:
+        w = np.ones_like(w, dtype=np.float64)
+    p = w / float(w.sum())
+    rng = np.random.default_rng(int(seed))
+    idx = rng.choice(len(items), size=k, replace=False, p=p)
+    return [items[int(i)] for i in idx.tolist()]
+
+
+def select_external_pipes(
+    *,
+    inp_path: str | Path,
+    external_pipes: Sequence[str],
+    target_pipe_ids: Sequence[str],
+    external_pipe_count: int,
+    sampling_mode: str,
+    seed: int,
+) -> Tuple[List[str], Dict[str, Any]]:
+    """Select external pipes for regional detector hard negatives."""
+    external_pipes = [str(p) for p in external_pipes]
+    n_available = len(external_pipes)
+    count = int(external_pipe_count)
+    mode = str(sampling_mode).lower()
+    debug: Dict[str, Any] = {
+        "available_external_pipes": int(n_available),
+        "requested_external_pipe_count": int(count),
+        "sampling_mode": mode,
+        "selected_external_pipe_count": 0,
+    }
+    if count == 0 or n_available == 0:
+        debug["selection_reason"] = "disabled_or_empty"
+        return [], debug
+    if count < -1:
+        raise ValueError("external_pipe_count must be -1, 0, or a positive integer")
+    if count == -1 or count >= n_available:
+        debug["selection_reason"] = "all"
+        debug["selected_external_pipe_count"] = int(n_available)
+        return list(external_pipes), debug
+
+    if mode == "random":
+        rng = random.Random(int(seed))
+        selected = list(external_pipes)
+        rng.shuffle(selected)
+        selected = selected[:count]
+        debug["selection_reason"] = "random"
+    elif mode == "distance":
+        target_pipe_ids = [str(p) for p in target_pipe_ids]
+        if not target_pipe_ids:
+            raise ValueError("distance external sampling requires at least one target pipe")
+
+        sampling_pipe_ids = list(target_pipe_ids) + list(external_pipes)
+        sampling_oracle = PipeDistanceOracle.build(inp_path, sampling_pipe_ids)
+        sampling_oracle.ensure_pipe_matrix()
+        if sampling_oracle.pipe_dist is None:
+            raise RuntimeError("PipeDistanceOracle.ensure_pipe_matrix() did not populate pipe_dist")
+
+        nt = len(target_pipe_ids)
+        ne = len(external_pipes)
+        dist_ext_to_target = sampling_oracle.pipe_dist[nt: nt + ne, :nt]
+        distances = dist_ext_to_target.min(axis=1).astype(np.float64, copy=False).tolist()
+
+        selected = _distance_weighted_sample_without_replacement(items=external_pipes, distances=distances, k=count, seed=seed)
+        finite_d = [float(x) for x in distances if math.isfinite(float(x))]
+        debug["selection_reason"] = "distance_weighted_pipe_to_target_pipe"
+        debug["distance_definition"] = "min pipe distance from each external pipe to target pipes via PipeDistanceOracle"
+        debug["distance_stats_m"] = {
+            "min": float(np.min(finite_d)) if finite_d else None,
+            "median": float(np.median(finite_d)) if finite_d else None,
+            "max": float(np.max(finite_d)) if finite_d else None,
+        }
+        distance_by_pipe = {p: float(d) for p, d in zip(external_pipes, distances)}
+        selected_finite_d = [distance_by_pipe[p] for p in selected if math.isfinite(float(distance_by_pipe[p]))]
+        debug["selected_distance_stats_m"] = {
+            "min": float(np.min(selected_finite_d)) if selected_finite_d else None,
+            "median": float(np.median(selected_finite_d)) if selected_finite_d else None,
+            "max": float(np.max(selected_finite_d)) if selected_finite_d else None,
+        }
+    else:
+        raise ValueError(f"Unknown external_pipe_sampling_mode={sampling_mode!r}; expected random or distance")
+
+    selected = [str(x) for x in selected]
+    debug["selected_external_pipe_count"] = int(len(selected))
+    debug["selected_external_pipes_preview"] = selected[:20]
+    return selected, debug
+
+
+def merge_scene_plans(
+    target_plan: Dict[str, List[Dict[str, Any]]],
+    external_plan: Optional[Dict[str, List[Dict[str, Any]]]],
+    *,
+    seed: int,
+) -> Dict[str, List[Dict[str, Any]]]:
+    rng = random.Random(int(seed))
+    out: Dict[str, List[Dict[str, Any]]] = {"train": [], "val": [], "test": []}
+    for split in out.keys():
+        rows = []
+        for r in target_plan.get(split, []):
+            rr = dict(r)
+            rr["region_sample_role"] = "target"
+            rows.append(rr)
+        if external_plan is not None:
+            for r in external_plan.get(split, []):
+                rr = dict(r)
+                rr["region_sample_role"] = "external"
+                rows.append(rr)
+        rng.shuffle(rows)
+        out[split] = rows
+    return out
+
+
+def _slice_batch_for_area(batch: Dict[str, Any], keep_indices: torch.Tensor) -> Dict[str, Any]:
+    """Slice a collated batch along dimension 0 while preserving non-batch metadata."""
+    if keep_indices.dim() != 1:
+        keep_indices = keep_indices.view(-1)
+    keep_cpu = keep_indices.detach().cpu().numpy().astype(np.int64, copy=False)
+    n0 = int(batch["pipe_label"].shape[0]) if hasattr(batch.get("pipe_label"), "shape") else len(batch["pipe_label"])
+
+    out: Dict[str, Any] = {}
+    for key, value in batch.items():
+        if value is None:
+            out[key] = None
+        elif torch.is_tensor(value):
+            if value.dim() > 0 and int(value.shape[0]) == n0:
+                out[key] = value.index_select(0, keep_indices.to(value.device))
+            else:
+                out[key] = value
+        elif isinstance(value, np.ndarray):
+            if value.ndim > 0 and int(value.shape[0]) == n0:
+                out[key] = value[keep_cpu]
+            else:
+                out[key] = value
+        elif isinstance(value, list):
+            if len(value) == n0:
+                out[key] = [value[int(i)] for i in keep_cpu]
+            else:
+                out[key] = value
+        elif isinstance(value, tuple):
+            if len(value) == n0:
+                out[key] = tuple(value[int(i)] for i in keep_cpu)
+            else:
+                out[key] = value
+        else:
+            out[key] = value
+    return out
+
+
+class AreaFilteredLoader:
+    """View of a DataLoader that keeps samples whose true pipe label is in one area."""
+
+    def __init__(self, base_loader: Iterable[Dict[str, Any]], pipe_label_to_area: Sequence[str], area: str):
+        self.base_loader = base_loader
+        self.pipe_label_to_area = list(pipe_label_to_area)
+        self.area = str(area)
+
+    def __iter__(self):
+        for batch in self.base_loader:
+            labels = torch.as_tensor(batch["pipe_label"], dtype=torch.long)
+            keep_list = []
+            for i, label in enumerate(labels.detach().cpu().tolist()):
+                if 0 <= int(label) < len(self.pipe_label_to_area) and self.pipe_label_to_area[int(label)] == self.area:
+                    keep_list.append(i)
+            if not keep_list:
+                continue
+            keep = torch.as_tensor(keep_list, dtype=torch.long)
+            yield _slice_batch_for_area(batch, keep)
+
+    def __len__(self) -> int:
+        return len(self.base_loader) if hasattr(self.base_loader, "__len__") else 0
+
+
+def count_area_samples(loader: Iterable[Dict[str, Any]], pipe_label_to_area: Sequence[str]) -> Tuple[Dict[str, int], int]:
+    counts: Dict[str, int] = defaultdict(int)
+    skipped_ignore = 0
+    for batch in loader:
+        labels = torch.as_tensor(batch["pipe_label"], dtype=torch.long)
+        for label in labels.detach().cpu().tolist():
+            lab = int(label)
+            if 0 <= lab < len(pipe_label_to_area):
+                counts[pipe_label_to_area[lab]] += 1
+            else:
+                # no-leak / external-leak samples have ignore labels and do not
+                # belong to any true target-pipe area for localization metrics.
+                skipped_ignore += 1
+    return dict(sorted(counts.items())), int(skipped_ignore)
+
+
+def print_area_evaluation(
+    *,
+    evaluator: DetectorEvaluator,
+    detector: LeakDetector,
+    loader: Iterable[Dict[str, Any]],
+    device: torch.device,
+    prepare_inputs_fn,
+    loss_fn: LeakDetectorLoss,
+    pipe_label_to_area: Sequence[str],
+    prefix: str,
+) -> Dict[str, Dict[str, Any]]:
+    counts, skipped_ignore = count_area_samples(loader, pipe_label_to_area)
+    results: Dict[str, Dict[str, Any]] = {}
+    if not counts:
+        print(f"{now()} {prefix} by-area: no target localization samples skipped_ignore={skipped_ignore}")
+        return results
+
+    print(f"{now()} {prefix} by-area sample_counts={counts} skipped_ignore={skipped_ignore}")
+    area_order = sorted([a for a in counts.keys() if a not in {"Unknown", "Boundary"}])
+    for special in ("Boundary", "Unknown"):
+        if special in counts:
+            area_order.append(special)
+
+    for area in area_order:
+        area_loader = AreaFilteredLoader(loader, pipe_label_to_area, area)
+        metrics = evaluator.evaluate(
+            detector,
+            area_loader,
+            device,
+            prepare_inputs_fn=prepare_inputs_fn,
+            loss_fn=loss_fn,
+        )
+        results[area] = metrics
+        print(evaluator.format_brief(f"{prefix} | {area} (n={counts.get(area, 0)})", metrics))
+    return results
 
 
 # -----------------------------------------------------------------------------
@@ -530,6 +876,9 @@ def train_one_epoch(
         severity_target = batch.get("severity_target", None)
         if severity_target is not None:
             severity_target = torch.as_tensor(severity_target, dtype=torch.float32, device=device)
+        severity_sample_weight = batch.get("severity_sample_weight", None)
+        if severity_sample_weight is not None:
+            severity_sample_weight = torch.as_tensor(severity_sample_weight, dtype=torch.float32, device=device)
 
         detector_inputs = prepare_detector_inputs(
             detector=detector,
@@ -546,7 +895,13 @@ def train_one_epoch(
             predictor_pred_seg=predictor_pred_seg,
         )
         out = detector.forward(**detector_inputs)
-        loss_dict = loss_fn(out, pipe_label=pipe_label, det_target=det_target, severity_target=severity_target)
+        loss_dict = loss_fn(
+            out,
+            pipe_label=pipe_label,
+            det_target=det_target,
+            severity_target=severity_target,
+            severity_sample_weight=severity_sample_weight,
+        )
         loss = loss_dict["loss"]
 
         optimizer.zero_grad(set_to_none=True)
@@ -580,8 +935,12 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--train_scene_count", type=int, default=12, help="number of training scenes per pipe")
     ap.add_argument("--val_scene_count", type=int, default=6, help="number of validation scenes per pipe")
     ap.add_argument("--test_scene_count", type=int, default=6, help="number of test scenes per pipe")
-    ap.add_argument("--leak_samples_per_scene", type=int, default=30, help="number of leak windows randomly sampled per scene in training mode")
-    ap.add_argument("--noleak_samples_per_scene", type=int, default=0, help="number of pre-onset no-leak windows randomly sampled per scene in training mode")
+    ap.add_argument("--leak_samples_per_scene", type=int, default=30, help="number of leak windows randomly sampled per target scene in training mode")
+    ap.add_argument("--noleak_samples_per_scene", type=int, default=0, help="number of pre-onset no-leak windows randomly sampled per target scene in training mode")
+    ap.add_argument("--target_areas", type=str, default="", help="comma-separated target areas for regional detector training, e.g. 'Area A,Area B'. Empty keeps full-network training")
+    ap.add_argument("--external_pipe_count", type=int, default=0, help="regional mode only: 0 disables external leaks, -1 uses all external pipes, >0 samples that many external pipes")
+    ap.add_argument("--external_pipe_sampling_mode", type=str, default="random", choices=["random", "distance"], help="how to sample external pipes when 0 < external_pipe_count < available external pipes")
+    ap.add_argument("--external_samples_per_scene", type=int, default=0, help="regional mode only: active external-leak windows sampled per external scene in training mode")
 
     ap.add_argument("--predictor_ckpt", type=str, required=True, help="predictor ckpt used for stats and predictor residual")
     ap.add_argument("--init_detector_ckpt", type=str, default=None, help="optional detector checkpoint used to initialize the detector")
@@ -642,6 +1001,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--topk_values", type=str, default="1,10,20")
     ap.add_argument("--success_radii_m", type=str, default="100,300")
     ap.add_argument("--det_threshold", type=float, default=0.5)
+    ap.add_argument("--eval_by_area", action="store_true", help="print test metrics grouped by true leak pipe area parsed from INP comments")
 
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", type=str, default="auto")
@@ -675,7 +1035,9 @@ def main() -> None:
         print(f"{now()} device={device} seed={args.seed}")
         print(f"{now()} data_root={args.data_root}")
         print(f"{now()} scene_count_per_pipe train={args.train_scene_count} val={args.val_scene_count} test={args.test_scene_count}")
-        print(f"{now()} samples_per_scene leak={args.leak_samples_per_scene} noleak={args.noleak_samples_per_scene}")
+        print(f"{now()} samples_per_scene target_leak={args.leak_samples_per_scene} clean_noleak={args.noleak_samples_per_scene} external_leak={args.external_samples_per_scene}")
+        if str(args.target_areas).strip():
+            print(f"{now()} regional target_areas={args.target_areas} external_pipe_count={args.external_pipe_count} external_pipe_sampling_mode={args.external_pipe_sampling_mode}")
         print(f"{now()} severity_scale={args.severity_scale} severity_weight={args.severity_weight}")
         if args.init_detector_ckpt:
             print(f"{now()} init_detector_ckpt={args.init_detector_ckpt}")
@@ -692,28 +1054,99 @@ def main() -> None:
         raise ValueError("predictor ckpt missing standardizer_mean / standardizer_std")
     stdzr = SensorStandardizer(mean=np.asarray(std_mean, dtype=np.float32), std=np.asarray(std_std, dtype=np.float32))
 
-    pipe_ids_in_order = load_pipe_ids_from_inp(args.inp_path)
+    full_pipe_ids_in_order = load_pipe_ids_from_inp(args.inp_path)
+    pipe_area_map = load_pipe_area_map_from_inp(args.inp_path)
+    target_areas = parse_area_list(args.target_areas)
+    regional_mode = bool(target_areas)
     all_rows = load_scene_rows(Path(args.data_root))
-    if args.eval_only:
-        scene_plan, plan_debug = split_scene_rows_for_eval_only(
-            all_rows,
-            test_scene_count=args.test_scene_count,
+
+    selected_external_pipes: List[str] = []
+    external_debug: Dict[str, Any] = {}
+    if regional_mode:
+        target_area_set = set(target_areas)
+        target_pipe_ids = [pid for pid in full_pipe_ids_in_order if pipe_area_map.get(str(pid), "Unknown") in target_area_set]
+        if not target_pipe_ids:
+            raise ValueError(f"No target pipes found for target_areas={target_areas}")
+        target_pipe_set = set(target_pipe_ids)
+        external_candidate_pipes = [pid for pid in full_pipe_ids_in_order if pid not in target_pipe_set]
+        selected_external_pipes, external_debug = select_external_pipes(
+            inp_path=args.inp_path,
+            external_pipes=external_candidate_pipes,
+            target_pipe_ids=target_pipe_ids,
+            external_pipe_count=args.external_pipe_count,
+            sampling_mode=args.external_pipe_sampling_mode,
             seed=args.seed,
         )
+        selected_external_pipe_set = set(selected_external_pipes)
+        target_rows = [dict(r) for r in all_rows if str(r["pipe_id"]) in target_pipe_set]
+        external_rows = [dict(r) for r in all_rows if str(r["pipe_id"]) in selected_external_pipe_set]
+        if not target_rows:
+            raise ValueError("Regional training selected no target rows from the manifest")
+
+        if args.eval_only:
+            target_plan, target_debug = split_scene_rows_for_eval_only(target_rows, test_scene_count=args.test_scene_count, seed=args.seed)
+            if external_rows:
+                external_plan, ext_plan_debug = split_scene_rows_for_eval_only(external_rows, test_scene_count=args.test_scene_count, seed=args.seed + 1009)
+            else:
+                external_plan, ext_plan_debug = {"train": [], "val": [], "test": []}, {"num_pipes": 0, "per_pipe": {}, "total_selected": {"train": 0, "val": 0, "test": 0}}
+        else:
+            target_plan, target_debug = split_scene_rows(
+                target_rows,
+                train_scene_count=args.train_scene_count,
+                val_scene_count=args.val_scene_count,
+                test_scene_count=args.test_scene_count,
+                seed=args.seed,
+            )
+            if external_rows:
+                external_plan, ext_plan_debug = split_scene_rows(
+                    external_rows,
+                    train_scene_count=args.train_scene_count,
+                    val_scene_count=args.val_scene_count,
+                    test_scene_count=args.test_scene_count,
+                    seed=args.seed + 1009,
+                )
+            else:
+                external_plan, ext_plan_debug = {"train": [], "val": [], "test": []}, {"num_pipes": 0, "per_pipe": {}, "total_selected": {"train": 0, "val": 0, "test": 0}}
+        scene_plan = merge_scene_plans(target_plan, external_plan, seed=args.seed + 2003)
+        plan_debug = {
+            "regional_mode": True,
+            "target_areas": target_areas,
+            "target_pipe_count": int(len(target_pipe_ids)),
+            "external": external_debug,
+            "target": target_debug,
+            "external_split": ext_plan_debug,
+            "per_pipe": {**target_debug.get("per_pipe", {}), **ext_plan_debug.get("per_pipe", {})},
+            "total_selected": {k: int(len(v)) for k, v in scene_plan.items()},
+        }
+        pipe_ids_in_order = target_pipe_ids
     else:
-        scene_plan, plan_debug = split_scene_rows(
-            all_rows,
-            train_scene_count=args.train_scene_count,
-            val_scene_count=args.val_scene_count,
-            test_scene_count=args.test_scene_count,
-            seed=args.seed,
-        )
+        if int(args.external_pipe_count) != 0 or int(args.external_samples_per_scene) != 0:
+            raise ValueError("external_pipe_count/external_samples_per_scene require --target_areas regional training")
+        pipe_ids_in_order = full_pipe_ids_in_order
+        if args.eval_only:
+            scene_plan, plan_debug = split_scene_rows_for_eval_only(
+                all_rows,
+                test_scene_count=args.test_scene_count,
+                seed=args.seed,
+            )
+        else:
+            scene_plan, plan_debug = split_scene_rows(
+                all_rows,
+                train_scene_count=args.train_scene_count,
+                val_scene_count=args.val_scene_count,
+                test_scene_count=args.test_scene_count,
+                seed=args.seed,
+            )
+        plan_debug["regional_mode"] = False
 
     if not args.quiet:
         for split_name in ("train", "val", "test"):
             info = summarize_rows(scene_plan.get(split_name, []))
             print(f"{now()} split={split_name} summary={info}")
-        shortage = {p: d for p, d in plan_debug["per_pipe"].items() if int(d.get("shortage", 0)) > 0}
+        if regional_mode:
+            print(f"{now()} regional target_pipe_count={len(pipe_ids_in_order)} selected_external_pipe_count={len(selected_external_pipes)}")
+            print(f"{now()} regional external_debug={external_debug}")
+        shortage = {p: d for p, d in plan_debug["per_pipe"].items() if isinstance(d, dict) and int(d.get("shortage", 0)) > 0}
         if shortage and not args.eval_only:
             print(f"{now()} [WARN] some pipes have fewer scenes than requested; num_shortage_pipes={len(shortage)}")
 
@@ -733,6 +1166,14 @@ def main() -> None:
     if sensor_ids != corpus.get_sensor_node_ids():
         raise ValueError("Sensor IDs do not match between predictor ckpt and dataset corpus")
     pipe_ids_in_order = corpus.get_pipe_ids_in_order()
+
+    pipe_label_to_area: Optional[List[str]] = None
+    if args.eval_by_area:
+        pipe_area_map = load_pipe_area_map_from_inp(args.inp_path)
+        pipe_label_to_area = make_pipe_label_to_area(pipe_ids_in_order, pipe_area_map)
+        if not args.quiet:
+            area_pipe_counts = dict(sorted((area, pipe_label_to_area.count(area)) for area in set(pipe_label_to_area)))
+            print(f"{now()} eval_by_area=True pipe_counts_by_area={area_pipe_counts}")
 
     oracle = PipeDistanceOracle.build(args.inp_path, pipe_ids_in_order)
     if hasattr(oracle, "ensure_pipe_matrix"):
@@ -754,6 +1195,7 @@ def main() -> None:
             l_det_steps=args.l_det,
             leak_samples_per_scene=args.leak_samples_per_scene,
             noleak_samples_per_scene=args.noleak_samples_per_scene,
+            external_samples_per_scene=args.external_samples_per_scene,
             severity_scale=args.severity_scale,
             eval_source=args.eval_source,
             eval_stride=args.eval_stride,
@@ -766,6 +1208,7 @@ def main() -> None:
             train_mode=False,
             l_pred_steps=args.l_pred,
             l_det_steps=args.l_det,
+            external_samples_per_scene=args.external_samples_per_scene,
             severity_scale=args.severity_scale,
             eval_source=args.eval_source,
             eval_stride=args.eval_stride,
@@ -778,6 +1221,7 @@ def main() -> None:
         train_mode=False,
         l_pred_steps=args.l_pred,
         l_det_steps=args.l_det,
+        external_samples_per_scene=args.external_samples_per_scene,
         severity_scale=args.severity_scale,
         eval_source=args.test_source,
         eval_stride=args.test_stride,
@@ -858,6 +1302,14 @@ def main() -> None:
             "loc_weight": float(effective_loc_weight),
             "severity_weight": float(args.severity_weight),
         },
+        "region_config": {
+            "regional_mode": bool(regional_mode),
+            "target_areas": target_areas,
+            "target_pipe_count": int(len(pipe_ids_in_order)),
+            "selected_external_pipe_count": int(len(selected_external_pipes)),
+            "selected_external_pipes": selected_external_pipes,
+            "external_pipe_sampling_mode": str(args.external_pipe_sampling_mode),
+        },
         "results": {},
     }
 
@@ -883,6 +1335,19 @@ def main() -> None:
                 loss_fn=loss_fn,
             )
             print(evaluator.format_brief(f"{residual_source} - TEST", test_metrics))
+            if args.eval_by_area:
+                if pipe_label_to_area is None:
+                    raise RuntimeError("eval_by_area=True but pipe_label_to_area was not initialized")
+                print_area_evaluation(
+                    evaluator=evaluator,
+                    detector=detector,
+                    loader=test_loader,
+                    device=device,
+                    prepare_inputs_fn=prepare_inputs_fn,
+                    loss_fn=loss_fn,
+                    pipe_label_to_area=pipe_label_to_area,
+                    prefix=f"{residual_source} - TEST",
+                )
             summary["results"][residual_source] = {
                 "eval_only": True,
                 "detector_ckpt": str(args.init_detector_ckpt),
@@ -953,6 +1418,7 @@ def main() -> None:
                         "sensor_ids": sensor_ids,
                         "pipe_ids_in_order": pipe_ids_in_order,
                         "args": vars(args),
+                        "region_config": summary.get("region_config", {}),
                         "best_metric": best_metric,
                         "select_metric": args.select_metric,
                     },
@@ -967,6 +1433,7 @@ def main() -> None:
                 "sensor_ids": sensor_ids,
                 "pipe_ids_in_order": pipe_ids_in_order,
                 "args": vars(args),
+                "region_config": summary.get("region_config", {}),
             },
             last_path,
         )
@@ -980,6 +1447,19 @@ def main() -> None:
             loss_fn=loss_fn,
         )
         print(evaluator.format_brief(f"{residual_source} - TEST", test_metrics))
+        if args.eval_by_area:
+            if pipe_label_to_area is None:
+                raise RuntimeError("eval_by_area=True but pipe_label_to_area was not initialized")
+            print_area_evaluation(
+                evaluator=evaluator,
+                detector=detector,
+                loader=test_loader,
+                device=device,
+                prepare_inputs_fn=prepare_inputs_fn,
+                loss_fn=loss_fn,
+                pipe_label_to_area=pipe_label_to_area,
+                prefix=f"{residual_source} - TEST",
+            )
 
         summary["results"][residual_source] = {
             "best_epoch": best_epoch,

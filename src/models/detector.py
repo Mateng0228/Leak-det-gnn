@@ -620,9 +620,11 @@ class LeakDetectorLoss(nn.Module):
     Total loss:
         loc_weight * CE(pipe_logits, pipe_label)
       + det_weight * BCE(det_logit, det_target)
-      + severity_weight * L1(severity_pred, severity_target)
+      + severity_weight * weighted_L1(severity_pred, severity_target)
 
-    `pipe_label == pipe_ignore_index` means the sample has no valid pipe-level localization/severity target.
+    - `pipe_label == pipe_ignore_index` means the sample has no valid pipe-level localization target.
+    - If `severity_sample_weight` is provided to forward(), severity loss explicitly controls which samples
+    contribute to severity loss; e.g. external_leak can use weight 0.
     """
     def __init__(
         self,
@@ -665,6 +667,7 @@ class LeakDetectorLoss(nn.Module):
         pipe_label: torch.Tensor,
         det_target: Optional[torch.Tensor] = None,
         severity_target: Optional[torch.Tensor] = None,
+        severity_sample_weight: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         pipe_logits = outputs["pipe_logits"]
         det_logit = outputs.get("det_logit", None)
@@ -698,17 +701,30 @@ class LeakDetectorLoss(nn.Module):
             severity_target = severity_target.to(device=pipe_logits.device, dtype=pipe_logits.dtype).view(-1)
             if severity_target.size(0) != B:
                 raise ValueError(f"Batch size mismatch between pipe_logits and severity_target: {B} vs {severity_target.size(0)}")
-            if valid.any():
-                loss_severity = F.l1_loss(severity_pred[valid], severity_target[valid])
+
+            if severity_sample_weight is None:
+                sev_w = valid.to(device=pipe_logits.device, dtype=pipe_logits.dtype)
+            else:
+                sev_w = severity_sample_weight.to(device=pipe_logits.device, dtype=pipe_logits.dtype).view(-1)
+                if sev_w.size(0) != B:
+                    raise ValueError(f"Batch size mismatch between pipe_logits and severity_sample_weight: {B} vs {sev_w.size(0)}")
+                if (sev_w < 0).any():
+                    raise ValueError("severity_sample_weight must be non-negative")
+
+            sev_w_sum = sev_w.sum()
+            if bool((sev_w_sum > 0).item()):
+                loss_severity = (severity_pred - severity_target).abs().mul(sev_w).sum() / sev_w_sum.clamp_min(1e-12)
                 total = total + self.severity_weight * loss_severity
             else:
                 loss_severity = pipe_logits.new_zeros(())
         else:
             loss_severity = pipe_logits.new_zeros(())
+            sev_w_sum = pipe_logits.new_zeros(())
 
         return {
             "loss": total,
             "loss_det": loss_det,
             "loss_loc": loss_loc,
             "loss_severity": loss_severity,
+            "severity_sample_weight_sum": sev_w_sum.detach(),
         }
