@@ -1,11 +1,13 @@
 """
-Pipe-centric leak detector for single-leak pipe localization.
+Pipe-centric leak detector for pipe-supervised localization and optional region proposal.
 Key ideas:
 - shared temporal conv encoder with change-aware soft temporal gate
 - pipe queries built from static priors + line-graph PE + anchor-distance region encoding
 - topology-biased sensor-to-pipe cross-attention
 - shallow line-graph refinement with TransformerConv
-- outputs: {pipe_logits, det_logit, severity_pred}; severity_pred is event-level
+- always outputs pipe_logits and det_logit
+- optional severity head for local pipe detectors
+- optional region head for pipe-supervised region proposal
 """
 from __future__ import annotations
 from pathlib import Path
@@ -332,6 +334,110 @@ class DetectionHead(nn.Module):
         return self.mlp(torch.cat([mean_pool, max_pool], dim=-1)).squeeze(-1)
 
 
+
+class RegionHead(nn.Module):
+    """Region proposal head that fuses region-level pipe evidence.
+
+    This head is designed for pipe-supervised region proposal.
+    It receives both pipe-level representations and pipe logits, then builds one region logit per
+    region from four complementary evidence types:
+      - mean pooled pipe representation inside the region,
+      - max pooled pipe representation inside the region,
+      - pipe-logit attention pooled representation inside the region,
+      - embedded pipe-logit statistics: normalized logsumexp, max, mean.
+
+    Inputs:
+      z:           (B, P, D), pipe-level representations.
+      pipe_logits: (B, P), pipe-level localization logits.
+    Output:
+      region_logits: (B, R), one score per region.
+    """
+    def __init__(
+        self,
+        dim: int,
+        num_regions: int,
+        pipe_region_index: Sequence[int] | torch.Tensor,
+        hidden_dim: int = 256,
+        dropout: float = 0.1,
+        detach_pipe_logits: bool = False,
+    ) -> None:
+        super().__init__()
+        self.dim = int(dim)
+        self.num_regions = int(num_regions)
+        self.detach_pipe_logits = bool(detach_pipe_logits)
+        if self.num_regions <= 0:
+            raise ValueError(f"num_regions must be positive, got {num_regions}")
+
+        pipe_region_index = torch.as_tensor(pipe_region_index, dtype=torch.long).view(-1)
+        if pipe_region_index.numel() == 0:
+            raise ValueError("pipe_region_index cannot be empty")
+        bad = (pipe_region_index < 0) | (pipe_region_index >= self.num_regions)
+        if bool(bad.any().item()):
+            vals = pipe_region_index[bad]
+            raise ValueError(f"pipe_region_index contains invalid region ids for num_regions={self.num_regions}: min={int(vals.min())}, max={int(vals.max())}")
+        counts = torch.bincount(pipe_region_index, minlength=self.num_regions)
+        empty = (counts == 0).nonzero(as_tuple=False).view(-1).tolist()
+        if empty:
+            raise ValueError(f"Each region must contain at least one pipe; empty region ids={empty}")
+        self.register_buffer("pipe_region_index", pipe_region_index)
+        self.register_buffer("region_pipe_counts", counts.to(torch.float32))
+
+        self.norm = nn.LayerNorm(self.dim)
+        self.logit_stats_proj = nn.Sequential(
+            nn.Linear(3, self.dim),
+            nn.GELU(),
+        )
+        self.score_mlp = nn.Sequential(
+            nn.Linear(self.dim * 4, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, max(1, hidden_dim // 2)),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(max(1, hidden_dim // 2), 1),
+        )
+
+    def forward(self, z: torch.Tensor, pipe_logits: torch.Tensor) -> torch.Tensor:
+        if z.ndim != 3:
+            raise ValueError(f"RegionHead expects z with shape (B,P,D), got {tuple(z.shape)}")
+        B, P, D = z.shape
+        if D != self.dim:
+            raise ValueError(f"Feature dim mismatch: got {D}, expect {self.dim}")
+        if P != self.pipe_region_index.numel():
+            raise ValueError(f"Pipe count mismatch: got P={P}, expect {self.pipe_region_index.numel()}")
+        if pipe_logits.ndim != 2:
+            raise ValueError(f"RegionHead expects pipe_logits with shape (B,P), got {tuple(pipe_logits.shape)}")
+        if pipe_logits.size(0) != B or pipe_logits.size(1) != P:
+            raise ValueError(f"pipe_logits shape mismatch: got {tuple(pipe_logits.shape)}, expect ({B}, {P})")
+
+        z = self.norm(z)
+        logits_for_attn = pipe_logits.detach() if self.detach_pipe_logits else pipe_logits
+        region_scores = []
+        eps = torch.finfo(z.dtype).eps
+        for r in range(self.num_regions):
+            mask = self.pipe_region_index == r
+            zr = z[:, mask, :]               # (B, P_r, D)
+            lr = logits_for_attn[:, mask]    # (B, P_r)
+
+            mean_repr = torch.mean(zr, dim=1)
+            max_repr = torch.amax(zr, dim=1)
+
+            attn = torch.softmax(lr, dim=1)
+            pipe_attn_repr = torch.sum(zr * attn.unsqueeze(-1), dim=1)
+
+            # Pipe-logit statistics provide compact region evidence.
+            # The logsumexp term is normalized by region size to reduce the large-region prior.
+            pr = lr.size(1)
+            norm_lse = torch.logsumexp(lr, dim=1) - torch.log(lr.new_tensor(float(pr)).clamp_min(eps))
+            max_score = torch.amax(lr, dim=1)
+            mean_score = torch.mean(lr, dim=1)
+            stats = torch.stack([norm_lse, max_score, mean_score], dim=-1)
+            stats_emb = self.logit_stats_proj(stats)
+
+            region_repr = torch.cat([mean_repr, max_repr, pipe_attn_repr, stats_emb], dim=-1)
+            region_scores.append(self.score_mlp(region_repr).squeeze(-1))
+        return torch.stack(region_scores, dim=1)
+
 class EventSeverityHead(nn.Module):
     """Event-level severity head.
 
@@ -377,10 +483,14 @@ class LeakDetector(nn.Module):
     Inputs:
       residual / obs / pred: (B, L, S)
       tfeat:                 (B, L, T)
-    Outputs:
+
+    Always outputs:
       pipe_logits:           (B, P)
       det_logit:             (B,)
+
+    Optional outputs:
       severity_pred:         (B,), event-level severity normalized to [0, 1]
+      region_logits:         (B, R), leak-region proposal logits
     """
     def __init__(
         self,
@@ -399,10 +509,17 @@ class LeakDetector(nn.Module):
         pe_dim: int = 16,
         anchor_k: int = 6,
         refine_layers: int = 2,
+        enable_severity_head: bool = True,
+        enable_region_head: bool = False,
+        region_names: Optional[Sequence[str]] = None,
+        pipe_region_index: Optional[Sequence[int]] = None,
+        region_detach_pipe_logits: bool = False,
     ) -> None:
         super().__init__()
         if input_mode not in ("residual", "triple"):
             raise ValueError(f"Unsupported input_mode: {input_mode}")
+        self.enable_severity_head = bool(enable_severity_head)
+        self.enable_region_head = bool(enable_region_head)
         self.input_mode = input_mode
         if self.input_mode == "triple":
             self.triple_channels = _normalize_triple_channels(triple_channels)
@@ -431,6 +548,28 @@ class LeakDetector(nn.Module):
         self.sensor_node_idx = torch.tensor([self.node_to_idx[n] for n in self.sensor_node_ids], dtype=torch.long)
         self.num_nodes = len(self.node_names)
         self.num_pipes = len(self.pipe_ids)
+
+        if self.enable_region_head:
+            if pipe_region_index is None:
+                raise ValueError("pipe_region_index is required when enable_region_head=True")
+            pipe_region_index_t = torch.as_tensor(pipe_region_index, dtype=torch.long).view(-1)
+            if pipe_region_index_t.numel() != self.num_pipes:
+                raise ValueError(f"pipe_region_index length mismatch: got {pipe_region_index_t.numel()}, expect num_pipes={self.num_pipes}")
+            if region_names is None:
+                max_region = int(pipe_region_index_t.max().item()) if pipe_region_index_t.numel() > 0 else -1
+                region_names = [f"region_{i}" for i in range(max_region + 1)]
+            self.region_names = list(region_names)
+            self.num_regions = len(self.region_names)
+            if self.num_regions <= 0:
+                raise ValueError("region_names cannot be empty when enable_region_head=True")
+            if (pipe_region_index_t < 0).any() or (pipe_region_index_t >= self.num_regions).any():
+                bad = pipe_region_index_t[(pipe_region_index_t < 0) | (pipe_region_index_t >= self.num_regions)]
+                raise ValueError(f"pipe_region_index contains ids outside [0, {self.num_regions - 1}]: min={int(bad.min())}, max={int(bad.max())}")
+            self._pipe_region_index_arg = pipe_region_index_t
+        else:
+            self.region_names = []
+            self.num_regions = 0
+            self._pipe_region_index_arg = None
 
         # static priors
         node_static = _load_node_attribute(inp_path, self.node_names, self.node_to_idx, self.graph.link_endpoints)
@@ -470,7 +609,21 @@ class LeakDetector(nn.Module):
 
         self.loc_head = ScoreHead(pipe_hidden, hidden_dim=head_hidden, dropout=dropout)
         self.det_head = DetectionHead(pipe_hidden, hidden_dim=head_hidden, dropout=dropout)
-        self.severity_head = EventSeverityHead(pipe_hidden, hidden_dim=head_hidden, dropout=dropout, detach_loc=True)
+        self.severity_head = (
+            EventSeverityHead(pipe_hidden, hidden_dim=head_hidden, dropout=dropout, detach_loc=True)
+            if self.enable_severity_head else None
+        )
+        if self.enable_region_head:
+            self.region_head = RegionHead(
+                pipe_hidden,
+                num_regions=self.num_regions,
+                pipe_region_index=self._pipe_region_index_arg,
+                hidden_dim=head_hidden,
+                dropout=dropout,
+                detach_pipe_logits=region_detach_pipe_logits,
+            )
+        else:
+            self.region_head = None
 
     def _build_anchor_region_encoding(self, inp_path: str | Path, edge_index: torch.Tensor, anchor_k: int) -> torch.Tensor:
         adj = _build_adj_list(self.num_nodes, edge_index)
@@ -603,42 +756,50 @@ class LeakDetector(nn.Module):
                 x = norm(x + self.drop(F.gelu(x_new)))
             z = x.view(B, P, -1)
 
-        pipe_logits = self.loc_head(z)
         det_logit = self.det_head(z)
-        residual_summary = self._make_residual_summary(residual, x_sig)
-        severity_pred = self.severity_head(z, pipe_logits, residual_summary)
-        return {
-            "pipe_logits": pipe_logits,
-            "det_logit": det_logit,
-            "severity_pred": severity_pred,
-        }
+        pipe_logits = self.loc_head(z)
+
+        outputs = {"pipe_logits": pipe_logits, "det_logit": det_logit}
+
+        if self.severity_head is not None:
+            residual_summary = self._make_residual_summary(residual, x_sig)
+            outputs["severity_pred"] = self.severity_head(z, pipe_logits, residual_summary)
+
+        if self.region_head is not None:
+            outputs["region_logits"] = self.region_head(z, pipe_logits)
+
+        return outputs
 
 
 class LeakDetectorLoss(nn.Module):
-    """
-    Single-leak training loss for LeakDetector.
-    Total loss:
-        loc_weight * CE(pipe_logits, pipe_label)
-      + det_weight * BCE(det_logit, det_target)
-      + severity_weight * weighted_L1(severity_pred, severity_target)
+    """Unified single-leak loss for pipe-supervised detector training.
 
-    - `pipe_label == pipe_ignore_index` means the sample has no valid pipe-level localization target.
-    - If `severity_sample_weight` is provided to forward(), severity loss explicitly controls which samples
-    contribute to severity loss; e.g. external_leak can use weight 0.
+    Total loss can include four terms:
+        loc_weight      * CE(pipe_logits, pipe_label)
+      + det_weight      * BCE(det_logit, det_target)
+      + severity_weight * L1(severity_pred, severity_target) on valid pipe samples
+      + region_weight   * CE(region_logits, region_label) on valid pipe samples
+
+    `pipe_label == pipe_ignore_index` means the sample has no valid pipe-level
+    localization/severity/region target, e.g. clean no-leak windows.
     """
     def __init__(
         self,
         det_weight: float = 1.0,
         loc_weight: float = 1.0,
         severity_weight: float = 0.0,
+        region_weight: float = 0.0,
         pipe_ignore_index: int = -1,
+        region_ignore_index: int = -1,
         label_smoothing: float = 0.0,
     ) -> None:
         super().__init__()
         self.det_weight = float(det_weight)
         self.loc_weight = float(loc_weight)
         self.severity_weight = float(severity_weight)
+        self.region_weight = float(region_weight)
         self.pipe_ignore_index = int(pipe_ignore_index)
+        self.region_ignore_index = int(region_ignore_index)
         self.label_smoothing = float(label_smoothing)
 
     def _normalize_pipe_label(self, pipe_label: torch.Tensor, *, batch_size: int, num_pipes: int) -> torch.Tensor:
@@ -667,34 +828,41 @@ class LeakDetectorLoss(nn.Module):
         pipe_label: torch.Tensor,
         det_target: Optional[torch.Tensor] = None,
         severity_target: Optional[torch.Tensor] = None,
-        severity_sample_weight: Optional[torch.Tensor] = None,
+        region_label: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
+        if "pipe_logits" not in outputs:
+            raise KeyError("LeakDetectorLoss expects outputs['pipe_logits']")
         pipe_logits = outputs["pipe_logits"]
         det_logit = outputs.get("det_logit", None)
         severity_pred = outputs.get("severity_pred", None)
+        region_logits = outputs.get("region_logits", None)
         B, P = pipe_logits.shape
 
         pipe_label = self._normalize_pipe_label(pipe_label, batch_size=B, num_pipes=P).to(pipe_logits.device)
-        valid = pipe_label != self.pipe_ignore_index
-        if valid.any():
-            loss_loc = F.cross_entropy(pipe_logits[valid], pipe_label[valid], label_smoothing=self.label_smoothing)
+        valid_pipe = pipe_label != self.pipe_ignore_index
+
+        if valid_pipe.any():
+            loss_loc = F.cross_entropy(pipe_logits[valid_pipe], pipe_label[valid_pipe], label_smoothing=self.label_smoothing)
         else:
             loss_loc = pipe_logits.new_zeros(())
 
         total = self.loc_weight * loss_loc
 
-        if det_target is not None:
+        if det_target is not None and self.det_weight != 0.0:
             if det_logit is None:
                 raise ValueError("det_target is provided but outputs has no 'det_logit'")
-            det_target = det_target.to(device=det_logit.device, dtype=det_logit.dtype).view_as(det_logit)
+            det_logit = det_logit.view(-1)
+            det_target = det_target.to(device=det_logit.device, dtype=det_logit.dtype).view(-1)
+            if det_target.size(0) != det_logit.size(0):
+                raise ValueError(f"Batch size mismatch between det_logit and det_target: {det_logit.size(0)} vs {det_target.size(0)}")
             loss_det = F.binary_cross_entropy_with_logits(det_logit, det_target)
             total = total + self.det_weight * loss_det
         else:
             loss_det = pipe_logits.new_zeros(())
 
-        if severity_target is not None:
+        if severity_target is not None and self.severity_weight != 0.0:
             if severity_pred is None:
-                raise ValueError("severity_target is provided but outputs has no 'severity_pred'")
+                raise ValueError("severity_target is provided and severity_weight>0, but outputs has no 'severity_pred'")
             severity_pred = severity_pred.to(device=pipe_logits.device, dtype=pipe_logits.dtype).view(-1)
             if severity_pred.size(0) != B:
                 raise ValueError(f"severity_pred batch size mismatch: got {severity_pred.size(0)}, expect {B}")
@@ -702,29 +870,45 @@ class LeakDetectorLoss(nn.Module):
             if severity_target.size(0) != B:
                 raise ValueError(f"Batch size mismatch between pipe_logits and severity_target: {B} vs {severity_target.size(0)}")
 
-            if severity_sample_weight is None:
-                sev_w = valid.to(device=pipe_logits.device, dtype=pipe_logits.dtype)
-            else:
-                sev_w = severity_sample_weight.to(device=pipe_logits.device, dtype=pipe_logits.dtype).view(-1)
-                if sev_w.size(0) != B:
-                    raise ValueError(f"Batch size mismatch between pipe_logits and severity_sample_weight: {B} vs {sev_w.size(0)}")
-                if (sev_w < 0).any():
-                    raise ValueError("severity_sample_weight must be non-negative")
-
-            sev_w_sum = sev_w.sum()
-            if bool((sev_w_sum > 0).item()):
-                loss_severity = (severity_pred - severity_target).abs().mul(sev_w).sum() / sev_w_sum.clamp_min(1e-12)
+            if valid_pipe.any():
+                loss_severity = (severity_pred[valid_pipe] - severity_target[valid_pipe]).abs().mean()
                 total = total + self.severity_weight * loss_severity
             else:
                 loss_severity = pipe_logits.new_zeros(())
         else:
             loss_severity = pipe_logits.new_zeros(())
-            sev_w_sum = pipe_logits.new_zeros(())
+
+        if region_label is not None and self.region_weight != 0.0:
+            if region_logits is None:
+                raise ValueError("region_label is provided and region_weight>0, but outputs has no 'region_logits'")
+            if region_logits.ndim != 2:
+                raise ValueError(f"region_logits must have shape (B,R), got {tuple(region_logits.shape)}")
+            if region_logits.size(0) != B:
+                raise ValueError(f"Batch size mismatch between pipe_logits and region_logits: {B} vs {region_logits.size(0)}")
+            R = region_logits.size(1)
+            region_label = region_label.to(device=region_logits.device, dtype=torch.long).view(-1)
+            if region_label.size(0) != B:
+                raise ValueError(f"Batch size mismatch between pipe_logits and region_label: {B} vs {region_label.size(0)}")
+            valid_region = valid_pipe.to(region_logits.device) & (region_label != self.region_ignore_index)
+            if valid_region.any():
+                valid_region_labels = region_label[valid_region]
+                if (valid_region_labels < 0).any() or (valid_region_labels >= R).any():
+                    raise ValueError(f"region_label index out of range for num_regions={R}: min={int(valid_region_labels.min())}, max={int(valid_region_labels.max())}")
+                loss_region = F.cross_entropy(region_logits[valid_region], valid_region_labels, label_smoothing=self.label_smoothing)
+                total = total + self.region_weight * loss_region
+            else:
+                loss_region = pipe_logits.new_zeros(())
+        else:
+            loss_region = pipe_logits.new_zeros(())
+            valid_region = torch.zeros(B, device=pipe_logits.device, dtype=torch.bool)
 
         return {
             "loss": total,
             "loss_det": loss_det,
             "loss_loc": loss_loc,
+            "loss_pipe": loss_loc,
             "loss_severity": loss_severity,
-            "severity_sample_weight_sum": sev_w_sum.detach(),
+            "loss_region": loss_region,
+            "num_pipe_samples": valid_pipe.sum().detach(),
+            "num_region_samples": valid_region.sum().detach(),
         }

@@ -139,36 +139,23 @@
 # python -u scripts/train_lightweight_predictor.py \
 #   --data_path data/simulate/L-TOWN/normal/normal_200x14d \
 #   --inp_path data/raw/L-TOWN/L-TOWN.inp \
-#   --target_areas "Area A,Area B" \
 #   --train_scene_count 160 --val_scene_count 20 --test_scene_count 20 \
 #   --sampling_mode epoch_random --samples_per_epoch 100000 --eval_stride 4 \
 #   --loss_type mse \
 #   --best_metric rmse \
-#   --save_dir results/L-TOWN --best_suffix ab \
-#   --epochs 10 --seed 42 --log_every 100
+#   --save_dir results/L-TOWN \
+#   --epochs 15 --seed 42 --log_every 100
+
 # python -u scripts/train_detector.py \
 #   --data_root data/simulate/L-TOWN/leakage/single_sc36 \
-#   --predictor_ckpt results/L-TOWN/best_ab.pt \
+#   --predictor_ckpt results/L-TOWN/best.pt \
 #   --inp_path data/raw/L-TOWN/L-TOWN.inp \
 #   --out_dir results/L-TOWN \
 #   --residual_sources predictor --precompute_predictor \
 #   --train_scene_count 24 --val_scene_count 6 --test_scene_count 6 --leak_samples_per_scene 30 --noleak_samples_per_scene 15 \
-#   --target_areas "Area A,Area B" --external_pipe_count -1 --external_pipe_sampling_mode random --external_samples_per_scene 15 \
-#   --det_weight 1.0 --loc_weight 1.0 --severity_weight 0.5 \
+#   --detector_task region_proposal --region_names "Area A,Area B,Area C" \
+#   --det_weight 1.0 --loc_weight 1.0 --region_weight 0.5 \
+#   --grad_clip_epochs -1 --grad_clip_max_norm 5.0 \
 #   --eval_stride 8 --test_stride 8 \
 #   --select_metric success_at_300 --eval_by_area \
 #   --epochs 10 --seed 42 --log_every 500
-
-
-python -u scripts/train_detector.py \
-  --data_root data/simulate/L-TOWN/leakage/single_sc36 \
-  --predictor_ckpt results/L-TOWN/best_c.pt \
-  --inp_path data/raw/L-TOWN/L-TOWN.inp \
-  --out_dir results/L-TOWN \
-  --residual_sources predictor --precompute_predictor \
-  --train_scene_count 24 --val_scene_count 6 --test_scene_count 6 --leak_samples_per_scene 30 --noleak_samples_per_scene 15 \
-  --target_areas "Area C" --external_pipe_count 30 --external_pipe_sampling_mode distance --external_samples_per_scene 10 \
-  --det_weight 1.0 --loc_weight 1.0 --severity_weight 0.5 \
-  --eval_stride 8 --test_stride 8 \
-  --select_metric success_at_300 --eval_by_area \
-  --epochs 5 --seed 42 --log_every 200

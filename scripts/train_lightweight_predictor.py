@@ -123,9 +123,11 @@ def _extract_area_from_comment(raw_line: str) -> Optional[str]:
 
 
 def load_node_areas_from_inp(inp_path: str | Path) -> Dict[str, str]:
-    """
-    Parse node_id -> Area label from EPANET INP comments.
-    The expected inp file should annotate node lines with comments such as ``; ... ; Area C``.
+    """Parse node_id -> Area label from EPANET INP comments.
+
+    The BattLeDIM/L-TOWN files annotate node lines with comments such as
+    ``; ... ; Area C``.  Predictor regionalization only needs node/sensor
+    areas, so this parser reads JUNCTIONS plus common boundary-node sections.
     """
     node_sections = {"JUNCTIONS", "RESERVOIRS", "TANKS"}
     node_area: Dict[str, str] = {}
@@ -392,6 +394,16 @@ def resolve_best_metric(metrics: Dict[str, float], best_metric: str) -> float:
         raise ValueError(f"best_metric={best_metric!r} resolved to non-finite value: {val}")
     return val
 
+def _trainable_parameters(module: torch.nn.Module) -> List[torch.nn.Parameter]:
+    return [p for p in module.parameters() if p.requires_grad and p.grad is not None]
+
+
+def _grad_norm_to_float(value: Any) -> float:
+    if torch.is_tensor(value):
+        return float(value.detach().cpu().item())
+    return float(value)
+
+
 def train_one_epoch(
     *,
     model: torch.nn.Module,
@@ -400,7 +412,7 @@ def train_one_epoch(
     optimizer: torch.optim.Optimizer,
     device: torch.device,
     amp: bool = False,
-    grad_clip: float = 0.0,
+    grad_clip_max_norm: Optional[float] = None,
     epoch: Optional[int] = None,
     log_every: int = 0,
     quiet: bool = False,
@@ -414,12 +426,39 @@ def train_one_epoch(
     log_every = int(log_every)
     total_batches = len(loader) if hasattr(loader, "__len__") else None
 
+    clip_enabled = grad_clip_max_norm is not None and float(grad_clip_max_norm) > 0.0
+    clip_max = float(grad_clip_max_norm) if clip_enabled else 0.0
+    grad_norm_sum = 0.0
+    grad_norm_max = 0.0
+    grad_norm_count = 0
+    grad_clipped_count = 0
+    interval_grad_norm_sum = 0.0
+    interval_grad_norm_max = 0.0
+    interval_grad_norm_count = 0
+    interval_grad_clipped_count = 0
+
     def accumulate_loss_items(loss_dict: Dict[str, torch.Tensor]) -> None:
         for k, v in loss_dict.items():
             if torch.is_tensor(v) and v.ndim == 0:
                 val = float(v.detach().cpu().item())
                 totals[k] += val
                 interval_totals[k] += val
+
+    def accumulate_grad_norm(norm_value: Optional[float]) -> None:
+        nonlocal grad_norm_sum, grad_norm_max, grad_norm_count, grad_clipped_count
+        nonlocal interval_grad_norm_sum, interval_grad_norm_max, interval_grad_norm_count, interval_grad_clipped_count
+        if norm_value is None:
+            return
+        norm_f = float(norm_value)
+        grad_norm_sum += norm_f
+        grad_norm_max = max(grad_norm_max, norm_f)
+        grad_norm_count += 1
+        interval_grad_norm_sum += norm_f
+        interval_grad_norm_max = max(interval_grad_norm_max, norm_f)
+        interval_grad_norm_count += 1
+        if clip_enabled and norm_f > clip_max:
+            grad_clipped_count += 1
+            interval_grad_clipped_count += 1
 
     def maybe_log_batch() -> None:
         if bool(quiet) or log_every <= 0 or interval_batches <= 0:
@@ -435,7 +474,25 @@ def train_one_epoch(
         for key in ("loss", "loss_pred"):
             if key in interval_avg:
                 msg += f" {key}={interval_avg[key]:.6f}"
+        if clip_enabled and interval_grad_norm_count > 0:
+            grad_mean = interval_grad_norm_sum / float(interval_grad_norm_count)
+            clipped_pct = 100.0 * float(interval_grad_clipped_count) / float(interval_grad_norm_count)
+            msg += (
+                f" grad_norm_mean={grad_mean:.3f}"
+                f" grad_norm_max={interval_grad_norm_max:.3f}"
+                f" clip_max={clip_max:.3f}"
+                f" clipped={clipped_pct:.1f}%"
+            )
         log_print(msg, quiet=quiet)
+
+    def reset_interval_stats() -> None:
+        nonlocal interval_batches, interval_grad_norm_sum, interval_grad_norm_max, interval_grad_norm_count, interval_grad_clipped_count
+        interval_totals.clear()
+        interval_batches = 0
+        interval_grad_norm_sum = 0.0
+        interval_grad_norm_max = 0.0
+        interval_grad_norm_count = 0
+        interval_grad_clipped_count = 0
 
     if use_amp:
         scaler = torch.amp.GradScaler("cuda", enabled=True)
@@ -447,19 +504,24 @@ def train_one_epoch(
                 loss_dict = criterion(out, batch)
                 loss = loss_dict["loss"]
             scaler.scale(loss).backward()
-            if float(grad_clip) > 0:
+            grad_norm_before_clip: Optional[float] = None
+            if clip_enabled:
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), float(grad_clip))
+                trainable_params = _trainable_parameters(model)
+                if trainable_params:
+                    grad_norm_before_clip = _grad_norm_to_float(
+                        torch.nn.utils.clip_grad_norm_(trainable_params, clip_max)
+                    )
             scaler.step(optimizer)
             scaler.update()
 
             n_batches += 1
             interval_batches += 1
             accumulate_loss_items(loss_dict)
+            accumulate_grad_norm(grad_norm_before_clip)
             maybe_log_batch()
             if log_every > 0 and n_batches % log_every == 0:
-                interval_totals.clear()
-                interval_batches = 0
+                reset_interval_stats()
     else:
         for batch in loader:
             batch = move_batch_to_device(batch, device)
@@ -468,19 +530,30 @@ def train_one_epoch(
             loss_dict = criterion(out, batch)
             loss = loss_dict["loss"]
             loss.backward()
-            if float(grad_clip) > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), float(grad_clip))
+            grad_norm_before_clip = None
+            if clip_enabled:
+                trainable_params = _trainable_parameters(model)
+                if trainable_params:
+                    grad_norm_before_clip = _grad_norm_to_float(
+                        torch.nn.utils.clip_grad_norm_(trainable_params, clip_max)
+                    )
             optimizer.step()
 
             n_batches += 1
             interval_batches += 1
             accumulate_loss_items(loss_dict)
+            accumulate_grad_norm(grad_norm_before_clip)
             maybe_log_batch()
             if log_every > 0 and n_batches % log_every == 0:
-                interval_totals.clear()
-                interval_batches = 0
+                reset_interval_stats()
 
-    return {k: v / max(n_batches, 1) for k, v in totals.items()}
+    metrics = {k: v / max(n_batches, 1) for k, v in totals.items()}
+    if clip_enabled and grad_norm_count > 0:
+        metrics["grad_norm_mean"] = float(grad_norm_sum / float(grad_norm_count))
+        metrics["grad_norm_max"] = float(grad_norm_max)
+        metrics["grad_clip_max_norm"] = float(clip_max)
+        metrics["grad_clipped_ratio"] = float(grad_clipped_count) / float(grad_norm_count)
+    return metrics
 
 
 # -----------------------------------------------------------------------------
@@ -582,7 +655,8 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--batch_size", type=int, default=256)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--weight_decay", type=float, default=1e-4)
-    p.add_argument("--grad_clip", type=float, default=1.0)
+    p.add_argument("--grad_clip_epochs", type=int, default=0)
+    p.add_argument("--grad_clip_max_norm", type=float, default=5.0, help="Max total gradient norm when gradient clipping is enabled.")
     p.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--num_workers", type=int, default=0)
     p.add_argument("--amp", action="store_true")
@@ -599,6 +673,26 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--observation_csv", type=str, default="", help="Reserved; not implemented in first training script.")
     p.add_argument("--stable_intervals_json", type=str, default="", help="Reserved for observation calibration.")
     return p
+
+
+def resolve_grad_clip_for_epoch(args: argparse.Namespace, epoch: int) -> Optional[float]:
+    epochs = int(getattr(args, "grad_clip_epochs", 0))
+    max_norm = float(getattr(args, "grad_clip_max_norm", 0.0))
+    if epochs == 0 or max_norm <= 0.0:
+        return None
+    if epochs < 0:
+        return max_norm
+    return max_norm if int(epoch) <= epochs else None
+
+
+def describe_grad_clip(args: argparse.Namespace) -> str:
+    epochs = int(getattr(args, "grad_clip_epochs", 0))
+    max_norm = float(getattr(args, "grad_clip_max_norm", 0.0))
+    if epochs == 0 or max_norm <= 0.0:
+        return "disabled"
+    if epochs < 0:
+        return f"all epochs max_norm={max_norm:g}"
+    return f"first {epochs} epochs max_norm={max_norm:g}"
 
 
 def main() -> None:
@@ -761,6 +855,7 @@ def main() -> None:
     n_total = sum(int(p.numel()) for p in model.parameters())
     log_print(f"[model] params trainable={n_trainable} total={n_total}", quiet=args.quiet)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    log_print(f"[optim] lr={args.lr:g} weight_decay={args.weight_decay:g} grad_clip={describe_grad_clip(args)}", quiet=args.quiet)
 
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
     val_loader = None if val_ds is None else DataLoader(val_ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, pin_memory=(device.type == "cuda"))
@@ -795,11 +890,24 @@ def main() -> None:
             optimizer=optimizer,
             device=device,
             amp=args.amp,
-            grad_clip=args.grad_clip,
+            grad_clip_max_norm=resolve_grad_clip_for_epoch(args, epoch),
             epoch=epoch,
             log_every=args.log_every,
             quiet=args.quiet,
         )
+        if not args.quiet:
+            train_msg = f"[train] epoch={epoch:03d}"
+            for key in ("loss", "loss_pred"):
+                if key in train_metrics:
+                    train_msg += f" {key}={float(train_metrics[key]):.6f}"
+            if "grad_norm_mean" in train_metrics:
+                train_msg += (
+                    f" grad_norm_mean={float(train_metrics['grad_norm_mean']):.3f}"
+                    f" grad_norm_max={float(train_metrics['grad_norm_max']):.3f}"
+                    f" clip_max={float(train_metrics['grad_clip_max_norm']):.3f}"
+                    f" clipped={100.0 * float(train_metrics['grad_clipped_ratio']):.1f}%"
+                )
+            log_print(train_msg, quiet=args.quiet)
         val_metrics: Dict[str, float] = {}
         if val_loader is not None:
             val_metrics = evaluate(

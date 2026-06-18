@@ -3,7 +3,6 @@ import os
 import sys
 import argparse
 import json
-import math
 import random
 import re
 from collections import defaultdict
@@ -211,251 +210,32 @@ def parse_area_list(value: str) -> List[str]:
     return out
 
 
-def _distance_weighted_sample_without_replacement(items: Sequence[str], distances: Sequence[float], k: int, seed: int) -> List[str]:
-    """Sample k items without replacement using exp(-d / median(d)) weights."""
-    items = [str(x) for x in items]
-    k = int(k)
-    if k <= 0 or not items:
-        return []
-    if k >= len(items):
-        return list(items)
-
-    d = np.asarray([float(x) for x in distances], dtype=np.float64)
-    finite = np.isfinite(d)
-    if not finite.any():
-        rng = np.random.default_rng(int(seed))
-        idx = rng.choice(len(items), size=k, replace=False)
-        return [items[int(i)] for i in idx.tolist()]
-
-    max_finite = float(np.max(d[finite]))
-    d[~finite] = max_finite * 10.0 + 1.0
-    positive = d[d > 0]
-    tau = float(np.median(positive)) if positive.size > 0 else float(np.median(d))
-    if not math.isfinite(tau) or tau <= 0:
-        tau = max(float(np.mean(d)), 1.0)
-    w = np.exp(-d / tau)
-    w = np.asarray(w, dtype=np.float64)
-    if not np.isfinite(w).all() or float(w.sum()) <= 0:
-        w = np.ones_like(w, dtype=np.float64)
-    p = w / float(w.sum())
-    rng = np.random.default_rng(int(seed))
-    idx = rng.choice(len(items), size=k, replace=False, p=p)
-    return [items[int(i)] for i in idx.tolist()]
-
-
-def select_external_pipes(
+def _validate_pipe_regions(
     *,
-    inp_path: str | Path,
-    external_pipes: Sequence[str],
-    target_pipe_ids: Sequence[str],
-    external_pipe_count: int,
-    sampling_mode: str,
-    seed: int,
-) -> Tuple[List[str], Dict[str, Any]]:
-    """Select external pipes for regional detector hard negatives."""
-    external_pipes = [str(p) for p in external_pipes]
-    n_available = len(external_pipes)
-    count = int(external_pipe_count)
-    mode = str(sampling_mode).lower()
-    debug: Dict[str, Any] = {
-        "available_external_pipes": int(n_available),
-        "requested_external_pipe_count": int(count),
-        "sampling_mode": mode,
-        "selected_external_pipe_count": 0,
-    }
-    if count == 0 or n_available == 0:
-        debug["selection_reason"] = "disabled_or_empty"
-        return [], debug
-    if count < -1:
-        raise ValueError("external_pipe_count must be -1, 0, or a positive integer")
-    if count == -1 or count >= n_available:
-        debug["selection_reason"] = "all"
-        debug["selected_external_pipe_count"] = int(n_available)
-        return list(external_pipes), debug
-
-    if mode == "random":
-        rng = random.Random(int(seed))
-        selected = list(external_pipes)
-        rng.shuffle(selected)
-        selected = selected[:count]
-        debug["selection_reason"] = "random"
-    elif mode == "distance":
-        target_pipe_ids = [str(p) for p in target_pipe_ids]
-        if not target_pipe_ids:
-            raise ValueError("distance external sampling requires at least one target pipe")
-
-        sampling_pipe_ids = list(target_pipe_ids) + list(external_pipes)
-        sampling_oracle = PipeDistanceOracle.build(inp_path, sampling_pipe_ids)
-        sampling_oracle.ensure_pipe_matrix()
-        if sampling_oracle.pipe_dist is None:
-            raise RuntimeError("PipeDistanceOracle.ensure_pipe_matrix() did not populate pipe_dist")
-
-        nt = len(target_pipe_ids)
-        ne = len(external_pipes)
-        dist_ext_to_target = sampling_oracle.pipe_dist[nt: nt + ne, :nt]
-        distances = dist_ext_to_target.min(axis=1).astype(np.float64, copy=False).tolist()
-
-        selected = _distance_weighted_sample_without_replacement(items=external_pipes, distances=distances, k=count, seed=seed)
-        finite_d = [float(x) for x in distances if math.isfinite(float(x))]
-        debug["selection_reason"] = "distance_weighted_pipe_to_target_pipe"
-        debug["distance_definition"] = "min pipe distance from each external pipe to target pipes via PipeDistanceOracle"
-        debug["distance_stats_m"] = {
-            "min": float(np.min(finite_d)) if finite_d else None,
-            "median": float(np.median(finite_d)) if finite_d else None,
-            "max": float(np.max(finite_d)) if finite_d else None,
-        }
-        distance_by_pipe = {p: float(d) for p, d in zip(external_pipes, distances)}
-        selected_finite_d = [distance_by_pipe[p] for p in selected if math.isfinite(float(distance_by_pipe[p]))]
-        debug["selected_distance_stats_m"] = {
-            "min": float(np.min(selected_finite_d)) if selected_finite_d else None,
-            "median": float(np.median(selected_finite_d)) if selected_finite_d else None,
-            "max": float(np.max(selected_finite_d)) if selected_finite_d else None,
-        }
-    else:
-        raise ValueError(f"Unknown external_pipe_sampling_mode={sampling_mode!r}; expected random or distance")
-
-    selected = [str(x) for x in selected]
-    debug["selected_external_pipe_count"] = int(len(selected))
-    debug["selected_external_pipes_preview"] = selected[:20]
-    return selected, debug
-
-
-def merge_scene_plans(
-    target_plan: Dict[str, List[Dict[str, Any]]],
-    external_plan: Optional[Dict[str, List[Dict[str, Any]]]],
-    *,
-    seed: int,
-) -> Dict[str, List[Dict[str, Any]]]:
-    rng = random.Random(int(seed))
-    out: Dict[str, List[Dict[str, Any]]] = {"train": [], "val": [], "test": []}
-    for split in out.keys():
-        rows = []
-        for r in target_plan.get(split, []):
-            rr = dict(r)
-            rr["region_sample_role"] = "target"
-            rows.append(rr)
-        if external_plan is not None:
-            for r in external_plan.get(split, []):
-                rr = dict(r)
-                rr["region_sample_role"] = "external"
-                rows.append(rr)
-        rng.shuffle(rows)
-        out[split] = rows
-    return out
-
-
-def _slice_batch_for_area(batch: Dict[str, Any], keep_indices: torch.Tensor) -> Dict[str, Any]:
-    """Slice a collated batch along dimension 0 while preserving non-batch metadata."""
-    if keep_indices.dim() != 1:
-        keep_indices = keep_indices.view(-1)
-    keep_cpu = keep_indices.detach().cpu().numpy().astype(np.int64, copy=False)
-    n0 = int(batch["pipe_label"].shape[0]) if hasattr(batch.get("pipe_label"), "shape") else len(batch["pipe_label"])
-
-    out: Dict[str, Any] = {}
-    for key, value in batch.items():
-        if value is None:
-            out[key] = None
-        elif torch.is_tensor(value):
-            if value.dim() > 0 and int(value.shape[0]) == n0:
-                out[key] = value.index_select(0, keep_indices.to(value.device))
-            else:
-                out[key] = value
-        elif isinstance(value, np.ndarray):
-            if value.ndim > 0 and int(value.shape[0]) == n0:
-                out[key] = value[keep_cpu]
-            else:
-                out[key] = value
-        elif isinstance(value, list):
-            if len(value) == n0:
-                out[key] = [value[int(i)] for i in keep_cpu]
-            else:
-                out[key] = value
-        elif isinstance(value, tuple):
-            if len(value) == n0:
-                out[key] = tuple(value[int(i)] for i in keep_cpu)
-            else:
-                out[key] = value
+    pipe_ids: Sequence[str],
+    pipe_area_map: Dict[str, str],
+    region_names: Sequence[str],
+    context: str,
+) -> Dict[str, str]:
+    region_set = set(str(x) for x in region_names)
+    out: Dict[str, str] = {}
+    missing: List[str] = []
+    bad: Dict[str, str] = {}
+    for pid in pipe_ids:
+        area = str(pipe_area_map.get(str(pid), "Unknown"))
+        if not area:
+            missing.append(str(pid))
+        elif area not in region_set:
+            bad[str(pid)] = area
         else:
-            out[key] = value
-    return out
-
-
-class AreaFilteredLoader:
-    """View of a DataLoader that keeps samples whose true pipe label is in one area."""
-
-    def __init__(self, base_loader: Iterable[Dict[str, Any]], pipe_label_to_area: Sequence[str], area: str):
-        self.base_loader = base_loader
-        self.pipe_label_to_area = list(pipe_label_to_area)
-        self.area = str(area)
-
-    def __iter__(self):
-        for batch in self.base_loader:
-            labels = torch.as_tensor(batch["pipe_label"], dtype=torch.long)
-            keep_list = []
-            for i, label in enumerate(labels.detach().cpu().tolist()):
-                if 0 <= int(label) < len(self.pipe_label_to_area) and self.pipe_label_to_area[int(label)] == self.area:
-                    keep_list.append(i)
-            if not keep_list:
-                continue
-            keep = torch.as_tensor(keep_list, dtype=torch.long)
-            yield _slice_batch_for_area(batch, keep)
-
-    def __len__(self) -> int:
-        return len(self.base_loader) if hasattr(self.base_loader, "__len__") else 0
-
-
-def count_area_samples(loader: Iterable[Dict[str, Any]], pipe_label_to_area: Sequence[str]) -> Tuple[Dict[str, int], int]:
-    counts: Dict[str, int] = defaultdict(int)
-    skipped_ignore = 0
-    for batch in loader:
-        labels = torch.as_tensor(batch["pipe_label"], dtype=torch.long)
-        for label in labels.detach().cpu().tolist():
-            lab = int(label)
-            if 0 <= lab < len(pipe_label_to_area):
-                counts[pipe_label_to_area[lab]] += 1
-            else:
-                # no-leak / external-leak samples have ignore labels and do not
-                # belong to any true target-pipe area for localization metrics.
-                skipped_ignore += 1
-    return dict(sorted(counts.items())), int(skipped_ignore)
-
-
-def print_area_evaluation(
-    *,
-    evaluator: DetectorEvaluator,
-    detector: LeakDetector,
-    loader: Iterable[Dict[str, Any]],
-    device: torch.device,
-    prepare_inputs_fn,
-    loss_fn: LeakDetectorLoss,
-    pipe_label_to_area: Sequence[str],
-    prefix: str,
-) -> Dict[str, Dict[str, Any]]:
-    counts, skipped_ignore = count_area_samples(loader, pipe_label_to_area)
-    results: Dict[str, Dict[str, Any]] = {}
-    if not counts:
-        print(f"{now()} {prefix} by-area: no target localization samples skipped_ignore={skipped_ignore}")
-        return results
-
-    print(f"{now()} {prefix} by-area sample_counts={counts} skipped_ignore={skipped_ignore}")
-    area_order = sorted([a for a in counts.keys() if a not in {"Unknown", "Boundary"}])
-    for special in ("Boundary", "Unknown"):
-        if special in counts:
-            area_order.append(special)
-
-    for area in area_order:
-        area_loader = AreaFilteredLoader(loader, pipe_label_to_area, area)
-        metrics = evaluator.evaluate(
-            detector,
-            area_loader,
-            device,
-            prepare_inputs_fn=prepare_inputs_fn,
-            loss_fn=loss_fn,
+            out[str(pid)] = area
+    if missing or bad:
+        bad_preview = list(bad.items())[:20]
+        raise ValueError(
+            f"{context}: every selected pipe must map to one of region_names={list(region_names)}. "
+            f"missing_count={len(missing)} bad_count={len(bad)} bad_preview={bad_preview}"
         )
-        results[area] = metrics
-        print(evaluator.format_brief(f"{prefix} | {area} (n={counts.get(area, 0)})", metrics))
-    return results
-
+    return out
 
 # -----------------------------------------------------------------------------
 # Residual / detector input builders
@@ -852,6 +632,9 @@ def train_one_epoch(
     quiet: bool = False,
     severity_calibrate: bool = False,
 ) -> float:
+    if severity_calibrate and not getattr(detector, "enable_severity_head", True):
+        raise ValueError("severity_calibrate requires detector.enable_severity_head=True")
+
     if severity_calibrate:
         detector.eval()
         detector.severity_head.train()
@@ -862,6 +645,10 @@ def train_one_epoch(
 
     total_loss = 0.0
     total_n = 0
+    grad_norm_sum = 0.0
+    grad_norm_count = 0
+    grad_norm_max = 0.0
+    grad_clipped_count = 0
     for it, batch in enumerate(loader, start=1):
         leak_noisy_seg = batch["leak_noisy_seg"].to(device)
         baseline_noisy_seg = batch["baseline_noisy_seg"].to(device)
@@ -871,14 +658,6 @@ def train_one_epoch(
         predictor_pred_seg = batch.get("predictor_pred_seg", None)
         if predictor_pred_seg is not None:
             predictor_pred_seg = predictor_pred_seg.to(device)
-        pipe_label = torch.as_tensor(batch["pipe_label"], dtype=torch.long, device=device)
-        det_target = torch.as_tensor(batch.get("det_target", torch.ones_like(pipe_label, dtype=torch.float32)), dtype=torch.float32, device=device)
-        severity_target = batch.get("severity_target", None)
-        if severity_target is not None:
-            severity_target = torch.as_tensor(severity_target, dtype=torch.float32, device=device)
-        severity_sample_weight = batch.get("severity_sample_weight", None)
-        if severity_sample_weight is not None:
-            severity_sample_weight = torch.as_tensor(severity_sample_weight, dtype=torch.float32, device=device)
 
         detector_inputs = prepare_detector_inputs(
             detector=detector,
@@ -895,30 +674,69 @@ def train_one_epoch(
             predictor_pred_seg=predictor_pred_seg,
         )
         out = detector.forward(**detector_inputs)
+
+        pipe_label = torch.as_tensor(batch["pipe_label"], dtype=torch.long, device=device)
+        det_target_value = batch.get("det_target", batch.get("event_target", None))
+        det_target = None
+        if det_target_value is not None:
+            det_target = torch.as_tensor(det_target_value, dtype=torch.float32, device=device)
+        severity_target = batch.get("severity_target", None)
+        if severity_target is not None:
+            severity_target = torch.as_tensor(severity_target, dtype=torch.float32, device=device)
+        region_label = batch.get("region_label", None)
+        if region_label is not None:
+            region_label = torch.as_tensor(region_label, dtype=torch.long, device=device)
+
         loss_dict = loss_fn(
             out,
             pipe_label=pipe_label,
             det_target=det_target,
             severity_target=severity_target,
-            severity_sample_weight=severity_sample_weight,
+            region_label=region_label,
         )
         loss = loss_dict["loss"]
-
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
+        grad_norm_value: Optional[float] = None
+        grad_was_clipped = False
         if grad_clip_max_norm is not None and grad_clip_max_norm > 0:
-            torch.nn.utils.clip_grad_norm_(_trainable_parameters(detector), max_norm=float(grad_clip_max_norm))
+            grad_norm_tensor = torch.nn.utils.clip_grad_norm_(
+                _trainable_parameters(detector),
+                max_norm=float(grad_clip_max_norm),
+            )
+            grad_norm_value = float(grad_norm_tensor.detach().cpu().item() if torch.is_tensor(grad_norm_tensor) else grad_norm_tensor)
+            grad_was_clipped = grad_norm_value > float(grad_clip_max_norm)
+            grad_norm_sum += grad_norm_value
+            grad_norm_count += 1
+            grad_norm_max = max(grad_norm_max, grad_norm_value)
+            grad_clipped_count += int(grad_was_clipped)
         optimizer.step()
 
         bsz = int(pipe_label.size(0))
         total_loss += float(loss.item()) * bsz
         total_n += bsz
         if (not quiet) and (it % log_every == 0):
-            print(
-                f"{now()} [{residual_source}] train iter={it} "
-                f"loss={loss.item():.4f} loc={loss_dict['loss_loc'].item():.4f} "
-                f"det={loss_dict['loss_det'].item():.4f} sev={loss_dict['loss_severity'].item():.4f}"
-            )
+            parts = [f"{now()} [{residual_source}] train iter={it}", f"loss={loss.item():.4f}"]
+            if "loss_loc" in loss_dict:
+                parts.append(f"loc={loss_dict['loss_loc'].item():.4f}")
+            if "loss_det" in loss_dict:
+                parts.append(f"det={loss_dict['loss_det'].item():.4f}")
+            if "loss_severity" in loss_dict:
+                parts.append(f"sev={loss_dict['loss_severity'].item():.4f}")
+            if "loss_region" in loss_dict:
+                parts.append(f"region={loss_dict['loss_region'].item():.4f}")
+            if grad_clip_max_norm is not None and grad_clip_max_norm > 0 and grad_norm_count > 0:
+                grad_norm_mean = grad_norm_sum / max(grad_norm_count, 1)
+                clipped_pct = 100.0 * grad_clipped_count / max(grad_norm_count, 1)
+                parts.append(f"grad_norm_mean={grad_norm_mean:.3f}")
+                parts.append(f"grad_norm_max={grad_norm_max:.3f}")
+                parts.append(f"clip_max={float(grad_clip_max_norm):.3f}")
+                parts.append(f"clipped={clipped_pct:.1f}%")
+                grad_norm_sum = 0.0
+                grad_norm_count = 0
+                grad_norm_max = 0.0
+                grad_clipped_count = 0
+            print(" ".join(parts))
 
     return float(total_loss / max(total_n, 1))
 
@@ -928,19 +746,24 @@ def train_one_epoch(
 # -----------------------------------------------------------------------------
 
 def build_argparser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Train pipe-centric detector on single-leak matched baseline dataset")
+    ap = argparse.ArgumentParser(description="Train pipe-supervised WDS detector on single-leak matched baseline dataset")
 
-    # data
+    # data / task
     ap.add_argument("--data_root", type=str, required=True, help="single-leak dataset root generated by leak_generation.py")
     ap.add_argument("--train_scene_count", type=int, default=12, help="number of training scenes per pipe")
     ap.add_argument("--val_scene_count", type=int, default=6, help="number of validation scenes per pipe")
     ap.add_argument("--test_scene_count", type=int, default=6, help="number of test scenes per pipe")
     ap.add_argument("--leak_samples_per_scene", type=int, default=30, help="number of leak windows randomly sampled per target scene in training mode")
     ap.add_argument("--noleak_samples_per_scene", type=int, default=0, help="number of pre-onset no-leak windows randomly sampled per target scene in training mode")
-    ap.add_argument("--target_areas", type=str, default="", help="comma-separated target areas for regional detector training, e.g. 'Area A,Area B'. Empty keeps full-network training")
-    ap.add_argument("--external_pipe_count", type=int, default=0, help="regional mode only: 0 disables external leaks, -1 uses all external pipes, >0 samples that many external pipes")
-    ap.add_argument("--external_pipe_sampling_mode", type=str, default="random", choices=["random", "distance"], help="how to sample external pipes when 0 < external_pipe_count < available external pipes")
-    ap.add_argument("--external_samples_per_scene", type=int, default=0, help="regional mode only: active external-leak windows sampled per external scene in training mode")
+    ap.add_argument(
+        "--detector_task",
+        type=str,
+        default="local_pipe",
+        choices=["local_pipe", "region_proposal"],
+        help="local_pipe: pipe localization on selected target_areas or full network; region_proposal: full-network pipe-supervised region proposal",
+    )
+    ap.add_argument("--target_areas", type=str, default="", help="local_pipe only: comma-separated target areas, e.g. 'Area C'. Empty keeps full-network pipe training")
+    ap.add_argument("--region_names", type=str, default="Area A,Area B,Area C", help="region_proposal: comma-separated region class names in stable label order")
 
     ap.add_argument("--predictor_ckpt", type=str, required=True, help="predictor ckpt used for stats and predictor residual")
     ap.add_argument("--init_detector_ckpt", type=str, default=None, help="optional detector checkpoint used to initialize the detector")
@@ -964,7 +787,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--eval_batch_size", type=int, default=256)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--weight_decay", type=float, default=1e-4)
-    ap.add_argument("--grad_clip_warmup", type=int, default=0, help="apply gradient clipping for the first N epochs")
+    ap.add_argument("--grad_clip_epochs", type=int, default=0, help="gradient clipping schedule: 0 disables, -1 enables for all epochs, N>0 enables for the first N epochs")
     ap.add_argument("--grad_clip_max_norm", type=float, default=5.0)
 
     # detector
@@ -979,29 +802,34 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--dt_input_mode", type=str, default="residual", choices=["residual", "triple"])
     ap.add_argument("--dt_triple_channels", type=str, default="obs,pred,residual")
     ap.add_argument("--dt_triple_channel_scales", type=str, default=None)
+    ap.add_argument("--region_detach_pipe_logits", action=argparse.BooleanOptionalAction, default=True, help="whether the region head uses detached pipe logits")
 
     # loss
-    ap.add_argument("--det_weight", type=float, default=1.0)
-    ap.add_argument("--loc_weight", type=float, default=1.0)
-    ap.add_argument("--severity_weight", type=float, default=1.0)
+    ap.add_argument("--det_weight", type=float, default=1.0, help="detection/eventness loss weight")
+    ap.add_argument("--loc_weight", type=float, default=1.0, help="pipe localization loss weight")
+    ap.add_argument("--severity_weight", type=float, default=0.5, help="local_pipe severity loss weight")
+    ap.add_argument("--region_weight", type=float, default=0.5, help="region_proposal region-classification loss weight")
     ap.add_argument("--pipe_ignore_index", type=int, default=-1)
+    ap.add_argument("--region_ignore_index", type=int, default=-1)
     ap.add_argument("--label_smoothing", type=float, default=0.0)
 
     # eval metrics
     ap.add_argument(
         "--select_metric",
         type=str,
-        default="success_at_300",
+        default="auto",
         choices=[
-            "loss", "det_f1", "accuracy_1", "accuracy_5", "accuracy_10", "accuracy_20",
+            "auto", "loss",
+            "det_f1", "accuracy_1", "accuracy_5", "accuracy_10", "accuracy_20",
             "success_at_50", "success_at_100", "success_at_300", "ATD",
             "severity_mae_m3h", "severity_rmse_m3h",
+            "region_accuracy", "region_top2_accuracy", "region_macro_recall",
         ],
     )
     ap.add_argument("--topk_values", type=str, default="1,10,20")
     ap.add_argument("--success_radii_m", type=str, default="100,300")
     ap.add_argument("--det_threshold", type=float, default=0.5)
-    ap.add_argument("--eval_by_area", action="store_true", help="print test metrics grouped by true leak pipe area parsed from INP comments")
+    ap.add_argument("--eval_by_area", action="store_true", help="include area-grouped metrics parsed from INP comments")
 
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", type=str, default="auto")
@@ -1021,6 +849,20 @@ def build_argparser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_argparser().parse_args()
+    args.detector_task = str(args.detector_task).lower()
+    if args.detector_task not in {"local_pipe", "region_proposal"}:
+        raise ValueError(f"detector_task must be 'local_pipe' or 'region_proposal', got {args.detector_task!r}")
+
+    enable_region_head = args.detector_task == "region_proposal"
+    enable_severity_head = args.detector_task == "local_pipe"
+    if args.severity_calibrate and not enable_severity_head:
+        raise ValueError("--severity_calibrate is only supported with --detector_task local_pipe")
+    if enable_region_head and str(args.target_areas).strip():
+        raise ValueError("--target_areas is only used with --detector_task local_pipe; region_proposal uses all configured regions")
+
+    selected_metric = str(args.select_metric)
+    if selected_metric == "auto":
+        selected_metric = "region_macro_recall" if enable_region_head else "success_at_300"
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1031,20 +873,34 @@ def main() -> None:
     if args.eval_only and not args.init_detector_ckpt:
         raise ValueError("--eval_only requires --init_detector_ckpt")
 
+    region_names = parse_area_list(args.region_names)
+    if enable_region_head and not region_names:
+        raise ValueError("--region_names must define at least one region for region_proposal")
+
     if not args.quiet:
         print(f"{now()} device={device} seed={args.seed}")
+        print(f"{now()} detector_task={args.detector_task} select_metric={selected_metric}")
         print(f"{now()} data_root={args.data_root}")
         print(f"{now()} scene_count_per_pipe train={args.train_scene_count} val={args.val_scene_count} test={args.test_scene_count}")
-        print(f"{now()} samples_per_scene target_leak={args.leak_samples_per_scene} clean_noleak={args.noleak_samples_per_scene} external_leak={args.external_samples_per_scene}")
-        if str(args.target_areas).strip():
-            print(f"{now()} regional target_areas={args.target_areas} external_pipe_count={args.external_pipe_count} external_pipe_sampling_mode={args.external_pipe_sampling_mode}")
-        print(f"{now()} severity_scale={args.severity_scale} severity_weight={args.severity_weight}")
+        print(f"{now()} samples_per_scene leak={args.leak_samples_per_scene} clean_noleak={args.noleak_samples_per_scene}")
+        if enable_region_head:
+            print(
+                f"{now()} region_names={region_names} region_weight={args.region_weight} "
+                f"region_detach_pipe_logits={args.region_detach_pipe_logits}"
+            )
+        else:
+            if str(args.target_areas).strip():
+                print(f"{now()} local pipe target_areas={args.target_areas}")
+            print(f"{now()} severity_scale={args.severity_scale} severity_weight={args.severity_weight}")
         if args.init_detector_ckpt:
             print(f"{now()} init_detector_ckpt={args.init_detector_ckpt}")
         if args.severity_calibrate:
             print(f"{now()} severity_calibrate=True; only severity_head parameters will be trainable")
         if args.eval_only:
             print(f"{now()} eval_only=True; skip training/validation and evaluate test split only")
+        if int(args.grad_clip_epochs) != 0:
+            clip_desc = "all epochs" if int(args.grad_clip_epochs) < 0 else f"first {int(args.grad_clip_epochs)} epochs"
+            print(f"{now()} grad_clip={clip_desc} max_norm={float(args.grad_clip_max_norm)}")
 
     predictor, predictor_ckpt = load_predictor(args.predictor_ckpt, device)
     sensor_ids: List[str] = list(predictor_ckpt["sensor_ids"])
@@ -1056,96 +912,75 @@ def main() -> None:
 
     full_pipe_ids_in_order = load_pipe_ids_from_inp(args.inp_path)
     pipe_area_map = load_pipe_area_map_from_inp(args.inp_path)
-    target_areas = parse_area_list(args.target_areas)
-    regional_mode = bool(target_areas)
     all_rows = load_scene_rows(Path(args.data_root))
 
-    selected_external_pipes: List[str] = []
-    external_debug: Dict[str, Any] = {}
-    if regional_mode:
-        target_area_set = set(target_areas)
-        target_pipe_ids = [pid for pid in full_pipe_ids_in_order if pipe_area_map.get(str(pid), "Unknown") in target_area_set]
-        if not target_pipe_ids:
-            raise ValueError(f"No target pipes found for target_areas={target_areas}")
-        target_pipe_set = set(target_pipe_ids)
-        external_candidate_pipes = [pid for pid in full_pipe_ids_in_order if pid not in target_pipe_set]
-        selected_external_pipes, external_debug = select_external_pipes(
-            inp_path=args.inp_path,
-            external_pipes=external_candidate_pipes,
-            target_pipe_ids=target_pipe_ids,
-            external_pipe_count=args.external_pipe_count,
-            sampling_mode=args.external_pipe_sampling_mode,
+    target_areas = parse_area_list(args.target_areas) if args.detector_task == "local_pipe" else []
+    regional_mode = bool(target_areas)
+    pipe_region_map_for_corpus: Optional[Dict[str, str]] = None
+
+    if enable_region_head:
+        pipe_ids_in_order = list(full_pipe_ids_in_order)
+        pipe_region_map_for_corpus = _validate_pipe_regions(
+            pipe_ids=pipe_ids_in_order,
+            pipe_area_map=pipe_area_map,
+            region_names=region_names,
+            context="region_proposal pipe_region_map",
+        )
+        selected_rows: List[Dict[str, Any]] = []
+        row_bad: Dict[str, str] = {}
+        region_set = set(region_names)
+        for r in all_rows:
+            pid = str(r["pipe_id"])
+            area = str(pipe_area_map.get(pid, "Unknown"))
+            if area not in region_set:
+                row_bad[pid] = area
+            else:
+                selected_rows.append(dict(r))
+        if row_bad:
+            raise ValueError(f"region_proposal found manifest rows outside region_names={region_names}: preview={list(row_bad.items())[:20]}")
+        if not selected_rows:
+            raise ValueError("region_proposal selected no manifest rows")
+    else:
+        if regional_mode:
+            target_area_set = set(target_areas)
+            pipe_ids_in_order = [pid for pid in full_pipe_ids_in_order if pipe_area_map.get(str(pid), "Unknown") in target_area_set]
+            if not pipe_ids_in_order:
+                raise ValueError(f"No target pipes found for target_areas={target_areas}")
+            target_pipe_set = set(pipe_ids_in_order)
+            selected_rows = [dict(r) for r in all_rows if str(r["pipe_id"]) in target_pipe_set]
+            if not selected_rows:
+                raise ValueError("local_pipe selected no target rows from the manifest")
+        else:
+            pipe_ids_in_order = list(full_pipe_ids_in_order)
+            selected_rows = [dict(r) for r in all_rows]
+
+    if args.eval_only:
+        scene_plan, plan_debug = split_scene_rows_for_eval_only(selected_rows, test_scene_count=args.test_scene_count, seed=args.seed)
+    else:
+        scene_plan, plan_debug = split_scene_rows(
+            selected_rows,
+            train_scene_count=args.train_scene_count,
+            val_scene_count=args.val_scene_count,
+            test_scene_count=args.test_scene_count,
             seed=args.seed,
         )
-        selected_external_pipe_set = set(selected_external_pipes)
-        target_rows = [dict(r) for r in all_rows if str(r["pipe_id"]) in target_pipe_set]
-        external_rows = [dict(r) for r in all_rows if str(r["pipe_id"]) in selected_external_pipe_set]
-        if not target_rows:
-            raise ValueError("Regional training selected no target rows from the manifest")
-
-        if args.eval_only:
-            target_plan, target_debug = split_scene_rows_for_eval_only(target_rows, test_scene_count=args.test_scene_count, seed=args.seed)
-            if external_rows:
-                external_plan, ext_plan_debug = split_scene_rows_for_eval_only(external_rows, test_scene_count=args.test_scene_count, seed=args.seed + 1009)
-            else:
-                external_plan, ext_plan_debug = {"train": [], "val": [], "test": []}, {"num_pipes": 0, "per_pipe": {}, "total_selected": {"train": 0, "val": 0, "test": 0}}
-        else:
-            target_plan, target_debug = split_scene_rows(
-                target_rows,
-                train_scene_count=args.train_scene_count,
-                val_scene_count=args.val_scene_count,
-                test_scene_count=args.test_scene_count,
-                seed=args.seed,
-            )
-            if external_rows:
-                external_plan, ext_plan_debug = split_scene_rows(
-                    external_rows,
-                    train_scene_count=args.train_scene_count,
-                    val_scene_count=args.val_scene_count,
-                    test_scene_count=args.test_scene_count,
-                    seed=args.seed + 1009,
-                )
-            else:
-                external_plan, ext_plan_debug = {"train": [], "val": [], "test": []}, {"num_pipes": 0, "per_pipe": {}, "total_selected": {"train": 0, "val": 0, "test": 0}}
-        scene_plan = merge_scene_plans(target_plan, external_plan, seed=args.seed + 2003)
-        plan_debug = {
-            "regional_mode": True,
-            "target_areas": target_areas,
-            "target_pipe_count": int(len(target_pipe_ids)),
-            "external": external_debug,
-            "target": target_debug,
-            "external_split": ext_plan_debug,
-            "per_pipe": {**target_debug.get("per_pipe", {}), **ext_plan_debug.get("per_pipe", {})},
-            "total_selected": {k: int(len(v)) for k, v in scene_plan.items()},
-        }
-        pipe_ids_in_order = target_pipe_ids
-    else:
-        if int(args.external_pipe_count) != 0 or int(args.external_samples_per_scene) != 0:
-            raise ValueError("external_pipe_count/external_samples_per_scene require --target_areas regional training")
-        pipe_ids_in_order = full_pipe_ids_in_order
-        if args.eval_only:
-            scene_plan, plan_debug = split_scene_rows_for_eval_only(
-                all_rows,
-                test_scene_count=args.test_scene_count,
-                seed=args.seed,
-            )
-        else:
-            scene_plan, plan_debug = split_scene_rows(
-                all_rows,
-                train_scene_count=args.train_scene_count,
-                val_scene_count=args.val_scene_count,
-                test_scene_count=args.test_scene_count,
-                seed=args.seed,
-            )
-        plan_debug["regional_mode"] = False
+    plan_debug["detector_task"] = args.detector_task
+    plan_debug["regional_mode"] = bool(regional_mode)
+    plan_debug["target_areas"] = target_areas
+    plan_debug["region_names"] = region_names if enable_region_head else []
 
     if not args.quiet:
         for split_name in ("train", "val", "test"):
             info = summarize_rows(scene_plan.get(split_name, []))
             print(f"{now()} split={split_name} summary={info}")
         if regional_mode:
-            print(f"{now()} regional target_pipe_count={len(pipe_ids_in_order)} selected_external_pipe_count={len(selected_external_pipes)}")
-            print(f"{now()} regional external_debug={external_debug}")
+            print(f"{now()} local pipe target_pipe_count={len(pipe_ids_in_order)} target_areas={target_areas}")
+        if enable_region_head:
+            counts_by_region: Dict[str, int] = defaultdict(int)
+            assert pipe_region_map_for_corpus is not None
+            for pid in pipe_ids_in_order:
+                counts_by_region[pipe_region_map_for_corpus[str(pid)]] += 1
+            print(f"{now()} region pipe_counts={dict(sorted(counts_by_region.items()))}")
         shortage = {p: d for p, d in plan_debug["per_pipe"].items() if isinstance(d, dict) and int(d.get("shortage", 0)) > 0}
         if shortage and not args.eval_only:
             print(f"{now()} [WARN] some pipes have fewer scenes than requested; num_shortage_pipes={len(shortage)}")
@@ -1162,14 +997,16 @@ def main() -> None:
         step_min=args.step_min,
         early_hours=args.early_hours,
         q0=args.q0,
+        pipe_region_map=pipe_region_map_for_corpus,
+        region_names=region_names if enable_region_head else None,
+        region_ignore_index=args.region_ignore_index,
     )
-    if sensor_ids != corpus.get_sensor_node_ids():
-        raise ValueError("Sensor IDs do not match between predictor ckpt and dataset corpus")
     pipe_ids_in_order = corpus.get_pipe_ids_in_order()
+    region_names_for_model = corpus.get_region_names() if enable_region_head else []
+    pipe_region_index = corpus.get_pipe_region_index() if enable_region_head else None
 
     pipe_label_to_area: Optional[List[str]] = None
     if args.eval_by_area:
-        pipe_area_map = load_pipe_area_map_from_inp(args.inp_path)
         pipe_label_to_area = make_pipe_label_to_area(pipe_ids_in_order, pipe_area_map)
         if not args.quiet:
             area_pipe_counts = dict(sorted((area, pipe_label_to_area.count(area)) for area in set(pipe_label_to_area)))
@@ -1183,6 +1020,14 @@ def main() -> None:
     val_scene_indices = corpus.scene_idx_from_rows(scene_plan["val"])
     test_scene_indices = corpus.scene_idx_from_rows(scene_plan["test"])
 
+    ds_common = dict(
+        l_pred_steps=args.l_pred,
+        l_det_steps=args.l_det,
+        severity_scale=args.severity_scale,
+        pipe_ignore_index=args.pipe_ignore_index,
+        region_ignore_index=args.region_ignore_index,
+        use_precomputed_predictor=bool(args.precompute_predictor and "predictor" in args.residual_sources),
+    )
     if args.eval_only:
         train_ds = None
         val_ds = None
@@ -1191,42 +1036,30 @@ def main() -> None:
             corpus,
             train_scene_indices,
             train_mode=True,
-            l_pred_steps=args.l_pred,
-            l_det_steps=args.l_det,
             leak_samples_per_scene=args.leak_samples_per_scene,
             noleak_samples_per_scene=args.noleak_samples_per_scene,
-            external_samples_per_scene=args.external_samples_per_scene,
-            severity_scale=args.severity_scale,
             eval_source=args.eval_source,
             eval_stride=args.eval_stride,
             seed=args.seed,
-            use_precomputed_predictor=bool(args.precompute_predictor and "predictor" in args.residual_sources),
+            **ds_common,
         )
         val_ds = LeakWindowDataset(
             corpus,
             val_scene_indices,
             train_mode=False,
-            l_pred_steps=args.l_pred,
-            l_det_steps=args.l_det,
-            external_samples_per_scene=args.external_samples_per_scene,
-            severity_scale=args.severity_scale,
             eval_source=args.eval_source,
             eval_stride=args.eval_stride,
             seed=args.seed + 1,
-            use_precomputed_predictor=bool(args.precompute_predictor and "predictor" in args.residual_sources),
+            **ds_common,
         )
     test_ds = LeakWindowDataset(
         corpus,
         test_scene_indices,
         train_mode=False,
-        l_pred_steps=args.l_pred,
-        l_det_steps=args.l_det,
-        external_samples_per_scene=args.external_samples_per_scene,
-        severity_scale=args.severity_scale,
         eval_source=args.test_source,
         eval_stride=args.test_stride,
         seed=args.seed + 2,
-        use_precomputed_predictor=bool(args.precompute_predictor and "predictor" in args.residual_sources),
+        **ds_common,
     )
 
     if bool(args.precompute_predictor and "predictor" in args.residual_sources):
@@ -1264,16 +1097,26 @@ def main() -> None:
         num_heads=args.dt_num_heads,
         pe_dim=args.dt_pe_dim,
         anchor_k=args.dt_anchor_k,
+        enable_severity_head=enable_severity_head,
+        enable_region_head=enable_region_head,
+        region_names=region_names_for_model if enable_region_head else None,
+        pipe_region_index=pipe_region_index if enable_region_head else None,
+        region_detach_pipe_logits=bool(args.region_detach_pipe_logits),
     )
     detector.to(device)
+    initial_detector_state = {k: v.detach().clone() for k, v in detector.state_dict().items()}
 
     effective_det_weight = 0.0 if args.severity_calibrate else args.det_weight
     effective_loc_weight = 0.0 if args.severity_calibrate else args.loc_weight
+    effective_severity_weight = float(args.severity_weight) if enable_severity_head else 0.0
+    effective_region_weight = float(args.region_weight) if enable_region_head else 0.0
     loss_fn = LeakDetectorLoss(
         det_weight=effective_det_weight,
         loc_weight=effective_loc_weight,
-        severity_weight=args.severity_weight,
+        severity_weight=effective_severity_weight,
+        region_weight=effective_region_weight,
         pipe_ignore_index=args.pipe_ignore_index,
+        region_ignore_index=args.region_ignore_index,
         label_smoothing=args.label_smoothing,
     )
     if args.severity_calibrate and (args.det_weight != 0.0 or args.loc_weight != 0.0) and not args.quiet:
@@ -1287,28 +1130,36 @@ def main() -> None:
         success_radii_m=success_radii_m,
         det_threshold=args.det_threshold,
         pipe_ignore_index=args.pipe_ignore_index,
+        region_names=region_names_for_model if enable_region_head else None,
+        region_ignore_index=args.region_ignore_index,
+        pipe_label_to_area=pipe_label_to_area,
     )
+    effective_loss_weights = {
+        "det_weight": float(effective_det_weight),
+        "loc_weight": float(effective_loc_weight),
+        "severity_weight": float(effective_severity_weight),
+        "region_weight": float(effective_region_weight),
+    }
 
     summary: Dict[str, Any] = {
         "args": vars(args),
+        "selected_metric": selected_metric,
         "scene_plan_debug": plan_debug,
         "scene_plan": {
             k: [f"{r['data_root']}::{r.get('group_uid', r['scene_uid'])}" for r in rows]
             for k, rows in scene_plan.items()
         },
         "split_summary": {k: summarize_rows(v) for k, v in scene_plan.items()},
-        "effective_loss_weights": {
-            "det_weight": float(effective_det_weight),
-            "loc_weight": float(effective_loc_weight),
-            "severity_weight": float(args.severity_weight),
-        },
-        "region_config": {
-            "regional_mode": bool(regional_mode),
+        "effective_loss_weights": effective_loss_weights,
+        "detector_config": {
+            "detector_task": args.detector_task,
+            "enable_region_head": bool(enable_region_head),
+            "enable_severity_head": bool(enable_severity_head),
+            "region_detach_pipe_logits": bool(args.region_detach_pipe_logits),
             "target_areas": target_areas,
-            "target_pipe_count": int(len(pipe_ids_in_order)),
-            "selected_external_pipe_count": int(len(selected_external_pipes)),
-            "selected_external_pipes": selected_external_pipes,
-            "external_pipe_sampling_mode": str(args.external_pipe_sampling_mode),
+            "region_names": region_names_for_model,
+            "pipe_count": int(len(pipe_ids_in_order)),
+            "sensor_count": int(len(sensor_ids)),
         },
         "results": {},
     }
@@ -1335,37 +1186,26 @@ def main() -> None:
                 loss_fn=loss_fn,
             )
             print(evaluator.format_brief(f"{residual_source} - TEST", test_metrics))
-            if args.eval_by_area:
-                if pipe_label_to_area is None:
-                    raise RuntimeError("eval_by_area=True but pipe_label_to_area was not initialized")
-                print_area_evaluation(
-                    evaluator=evaluator,
-                    detector=detector,
-                    loader=test_loader,
-                    device=device,
-                    prepare_inputs_fn=prepare_inputs_fn,
-                    loss_fn=loss_fn,
-                    pipe_label_to_area=pipe_label_to_area,
-                    prefix=f"{residual_source} - TEST",
-                )
+            for line in evaluator.format_area_briefs(f"{residual_source} - TEST", test_metrics):
+                print(line)
             summary["results"][residual_source] = {
                 "eval_only": True,
                 "detector_ckpt": str(args.init_detector_ckpt),
                 "test_metrics": test_metrics,
             }
             continue
+
         best_metric: Optional[float] = None
         best_epoch = -1
         best_path = out_dir / f"best_{residual_source}.ckpt"
         last_path = out_dir / f"last_{residual_source}.ckpt"
         epoch_logs: List[Dict[str, Any]] = []
 
-        # Fair init across residual sources, unless a checkpoint is provided.
         set_seed(args.seed)
         if args.init_detector_ckpt:
             _ = _load_detector_checkpoint(detector, args.init_detector_ckpt, device)
         else:
-            detector.apply(lambda m: m.reset_parameters() if hasattr(m, "reset_parameters") else None)
+            detector.load_state_dict(initial_detector_state)
 
         if args.severity_calibrate:
             trainable_names = _set_severity_calibration_trainable(detector)
@@ -1378,8 +1218,10 @@ def main() -> None:
         optimizer = torch.optim.AdamW(_trainable_parameters(detector), lr=args.lr, weight_decay=args.weight_decay)
 
         for epoch in range(1, args.epochs + 1):
+            assert train_ds is not None and train_loader is not None and val_loader is not None
             train_ds.resample_epoch(train_ds.seed + epoch)
-            current_grad_clip = args.grad_clip_max_norm if epoch <= args.grad_clip_warmup else None
+            use_grad_clip = (int(args.grad_clip_epochs) < 0) or (int(args.grad_clip_epochs) > 0 and epoch <= int(args.grad_clip_epochs))
+            current_grad_clip = args.grad_clip_max_norm if use_grad_clip else None
 
             train_loss = train_one_epoch(
                 detector,
@@ -1397,17 +1239,17 @@ def main() -> None:
                 severity_calibrate=args.severity_calibrate,
             )
             val_metrics = evaluator.evaluate(detector, val_loader, device, prepare_inputs_fn=prepare_inputs_fn, loss_fn=loss_fn)
-            if args.select_metric not in val_metrics:
-                raise KeyError(f"select_metric={args.select_metric!r} not found in validation metrics. Available keys: {sorted(val_metrics.keys())}")
-            sel_v = float(val_metrics[args.select_metric])
+            if selected_metric not in val_metrics:
+                raise KeyError(f"select_metric={selected_metric!r} not found in validation metrics. Available keys: {sorted(val_metrics.keys())}")
+            sel_v = float(val_metrics[selected_metric])
             epoch_logs.append({"epoch": epoch, "train_loss": train_loss, **val_metrics})
             if not args.quiet:
                 print(
                     f"{now()} [{residual_source}] VAL "
                     f"{evaluator.format_brief(f'epoch={epoch:03d}', val_metrics)} "
-                    f"train_loss={train_loss:.4f} sel({args.select_metric})={sel_v:.4f}"
+                    f"train_loss={train_loss:.4f} sel({selected_metric})={sel_v:.4f}"
                 )
-            if metric_better(sel_v, best_metric, args.select_metric):
+            if metric_better(sel_v, best_metric, selected_metric):
                 best_metric = sel_v
                 best_epoch = epoch
                 torch.save(
@@ -1418,9 +1260,9 @@ def main() -> None:
                         "sensor_ids": sensor_ids,
                         "pipe_ids_in_order": pipe_ids_in_order,
                         "args": vars(args),
-                        "region_config": summary.get("region_config", {}),
+                        "detector_config": summary.get("detector_config", {}),
                         "best_metric": best_metric,
-                        "select_metric": args.select_metric,
+                        "select_metric": selected_metric,
                     },
                     best_path,
                 )
@@ -1433,7 +1275,7 @@ def main() -> None:
                 "sensor_ids": sensor_ids,
                 "pipe_ids_in_order": pipe_ids_in_order,
                 "args": vars(args),
-                "region_config": summary.get("region_config", {}),
+                "detector_config": summary.get("detector_config", {}),
             },
             last_path,
         )
@@ -1447,19 +1289,8 @@ def main() -> None:
             loss_fn=loss_fn,
         )
         print(evaluator.format_brief(f"{residual_source} - TEST", test_metrics))
-        if args.eval_by_area:
-            if pipe_label_to_area is None:
-                raise RuntimeError("eval_by_area=True but pipe_label_to_area was not initialized")
-            print_area_evaluation(
-                evaluator=evaluator,
-                detector=detector,
-                loader=test_loader,
-                device=device,
-                prepare_inputs_fn=prepare_inputs_fn,
-                loss_fn=loss_fn,
-                pipe_label_to_area=pipe_label_to_area,
-                prefix=f"{residual_source} - TEST",
-            )
+        for line in evaluator.format_area_briefs(f"{residual_source} - TEST", test_metrics):
+            print(line)
 
         summary["results"][residual_source] = {
             "best_epoch": best_epoch,
