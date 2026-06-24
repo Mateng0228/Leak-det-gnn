@@ -5,7 +5,6 @@ __pycache__/
 data/**
 !data/raw/
 !data/raw/**/
-!data/raw/**/*.inp
 
 results/
 

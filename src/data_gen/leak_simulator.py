@@ -602,19 +602,46 @@ if __name__ == "__main__":
     start_datetime, peak_datetime, end_datetime = datetime(2019, 1, 1), datetime(2019, 1, 1), datetime(2019, 1, 8)
     
     scenario = LeakScenario(
-        scenario_id="p193_single",
+        scenario_id="short_test",
         start_datetime=start_datetime.strftime("%Y-%m-%d %H:%M"),
         duration_days=(end_datetime - start_datetime).days,
         leak_records=[
-            # LeakRecord(
-            #     leak_id="1",
-            #     pipe_id="p193",
-            #     leak_type="incipient",
-            #     start_datetime=start_datetime.strftime("%Y-%m-%d %H:%M"),
-            #     peak_datetime=peak_datetime.strftime("%Y-%m-%d %H:%M"),
-            #     end_datetime=end_datetime.strftime("%Y-%m-%d %H:%M"),
-            #     leak_diameter_m=0.01239,
-            # )
+            LeakRecord(
+                leak_id="1",
+                pipe_id="p257",
+                leak_type="abrupt",
+                start_datetime=start_datetime.strftime("%Y-%m-%d %H:%M"),
+                peak_datetime=peak_datetime.strftime("%Y-%m-%d %H:%M"),
+                end_datetime=end_datetime.strftime("%Y-%m-%d %H:%M"),
+                leak_diameter_m=0.011843,
+            ),
+            LeakRecord(
+                leak_id="2",
+                pipe_id="p427",
+                leak_type="abrupt",
+                start_datetime=start_datetime.strftime("%Y-%m-%d %H:%M"),
+                peak_datetime=peak_datetime.strftime("%Y-%m-%d %H:%M"),
+                end_datetime=end_datetime.strftime("%Y-%m-%d %H:%M"),
+                leak_diameter_m=0.0090731,
+            ),
+            LeakRecord(
+                leak_id="3",
+                pipe_id="p810",
+                leak_type="abrupt",
+                start_datetime=start_datetime.strftime("%Y-%m-%d %H:%M"),
+                peak_datetime=peak_datetime.strftime("%Y-%m-%d %H:%M"),
+                end_datetime=end_datetime.strftime("%Y-%m-%d %H:%M"),
+                leak_diameter_m=0.010028,
+            ),
+            LeakRecord(
+                leak_id="4",
+                pipe_id="p654",
+                leak_type="abrupt",
+                start_datetime=start_datetime.strftime("%Y-%m-%d %H:%M"),
+                peak_datetime=peak_datetime.strftime("%Y-%m-%d %H:%M"),
+                end_datetime=end_datetime.strftime("%Y-%m-%d %H:%M"),
+                leak_diameter_m=0.0087735,
+            ),
         ],
     )
     

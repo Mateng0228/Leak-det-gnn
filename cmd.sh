@@ -120,22 +120,20 @@
 
 
 # python -u src/data_gen/normal_generation.py \
-#   --config configs/sim_L-TOWN.yaml \
+#   --config configs/sim_LT.yaml \
 #   --output_root data/simulate/L-TOWN/normal/normal_200x14d \
 #   --n_scenarios 200 --duration_list 14d \
 #   --num_workers 20 \
 #   --groups_per_shard 100 \
 #   --seed 42  
 # python -u src/data_gen/leak_generation.py \
-#   --config configs/sim_L-TOWN.yaml \
+#   --config configs/sim_LT.yaml \
 #   --output_root data/simulate/L-TOWN/leakage/single_sc36 \
 #   --seed 101 \
 #   --abrupt_per_pipe 36 \
 #   --pre_list 12h --post_list 24h \
 #   --groups_per_shard 5000 \
 #   --num_workers 28
-
-
 # python -u scripts/train_lightweight_predictor.py \
 #   --data_path data/simulate/L-TOWN/normal/normal_200x14d \
 #   --inp_path data/raw/L-TOWN/L-TOWN.inp \
@@ -145,17 +143,32 @@
 #   --best_metric rmse \
 #   --save_dir results/L-TOWN \
 #   --epochs 15 --seed 42 --log_every 100
-
 # python -u scripts/train_detector.py \
 #   --data_root data/simulate/L-TOWN/leakage/single_sc36 \
-#   --predictor_ckpt results/L-TOWN/best.pt \
+#   --predictor_ckpt results/L-TOWN/predictor_normal.pt \
 #   --inp_path data/raw/L-TOWN/L-TOWN.inp \
-#   --out_dir results/L-TOWN \
+#   --out_dir results/Tmp \
 #   --residual_sources predictor --precompute_predictor \
 #   --train_scene_count 24 --val_scene_count 6 --test_scene_count 6 --leak_samples_per_scene 30 --noleak_samples_per_scene 15 \
-#   --detector_task region_proposal --region_names "Area A,Area B,Area C" \
-#   --det_weight 1.0 --loc_weight 1.0 --region_weight 0.5 \
-#   --grad_clip_epochs -1 --grad_clip_max_norm 5.0 \
+#   --detector_task full_network --region_names "Area A,Area B,Area C" \
+#   --det_weight 1.0 --loc_weight 1.0 --severity_weight 0.5 --region_weight 0.25 \
+#   --lr 5e-4 --grad_clip_epochs -1 --grad_clip_max_norm 5.0 \
 #   --eval_stride 8 --test_stride 8 \
 #   --select_metric success_at_300 --eval_by_area \
+#   --epochs 20 --seed 42 --log_every 500
+# python -u scripts/train_detector.py \
+#   --data_root data/simulate/L-TOWN/leakage/single_sc36 \
+#   --predictor_ckpt results/L-TOWN/predictor_normal.pt \
+#   --init_detector_ckpt results/L-TOWN/detector_normal.ckpt \
+#   --inp_path data/raw/L-TOWN/L-TOWN.inp \
+#   --out_dir results/Tmp \
+#   --residual_sources predictor --precompute_predictor \
+#   --severity_calibrate \
+#   --train_scene_count 24 --val_scene_count 6 --test_scene_count 6 --leak_samples_per_scene 60 --noleak_samples_per_scene 0 \
+#   --detector_task full_network --region_names "Area A,Area B,Area C" \
+#   --det_weight 0 --loc_weight 0 --severity_weight 1.0 --region_weight 0 \
+#   --lr 5e-5 --grad_clip_epochs -1 --grad_clip_max_norm 5.0 \
+#   --eval_stride 8 --test_stride 8 \
+#   --select_metric severity_mae_m3h --eval_by_area \
 #   --epochs 10 --seed 42 --log_every 500
+

@@ -221,7 +221,7 @@ class PipeDistanceOracle:
 
 class DetectorEvaluator:
     """
-    Unified evaluator for pipe-supervised leak detector validation/testing.
+    Unified raw-ranking evaluator for pipe-supervised leak detector validation/testing.
 
     Required model outputs:
       - pipe_logits: (B, P)
@@ -229,7 +229,7 @@ class DetectorEvaluator:
     Optional model outputs:
       - det_logit: (B,), detection/eventness logit.
       - severity_pred: (B,), severity prediction in normalized units.
-      - region_logits: (B, R), region proposal logits.
+      - region_logits: (B, R), auxiliary region-classification logits.
 
     Expected batch fields:
       - pipe_label: (B,), single target pipe index; pipe_ignore_index means no localization label.
@@ -708,66 +708,69 @@ class DetectorEvaluator:
         parts = [f"{tag}:"]
         if metrics.get("loss") is not None:
             parts.append(f"loss={metrics.get('loss', float('nan')):.4f}")
-        parts.append(f"AR={metrics.get('leak_ar', float('nan')):.4f}")
+
+        parts.append(f"AR={metrics.get('leak_ar', float('nan')):.2f}")
         for k in self.topk_values:
-            parts.append(f"accuracy_{k}={metrics.get(f'accuracy_{k}', float('nan')):.4f}")
-        parts.append(f"ATD={metrics.get('ATD', float('nan')):.4f}")
-        for r in self.success_radii_m:
-            key = f"success_at_{int(r)}"
-            parts.append(f"{key}={metrics.get(key, float('nan')):.4f}")
-        if "severity_mae_m3h" in metrics:
+            parts.append(f"a{k}={metrics.get(f'accuracy_{k}', float('nan')):.3f}")
+        if self.oracle is not None:
+            parts.append(f"ATD={metrics.get('ATD', float('nan')):.1f}")
+            for r in self.success_radii_m:
+                key = f"success_at_{int(r)}"
+                parts.append(f"s{int(r)}={metrics.get(key, float('nan')):.3f}")
+
+        if int(metrics.get("num_severity_samples", 0)) > 0:
             parts.append(f"sev_mae={metrics.get('severity_mae_m3h', float('nan')):.3f}")
             parts.append(f"sev_rmse={metrics.get('severity_rmse_m3h', float('nan')):.3f}")
-        if "det_f1" in metrics:
-            parts.append(f"det_f1={metrics.get('det_f1', float('nan')):.4f}")
-            parts.append(f"det_precision={metrics.get('det_precision', float('nan')):.4f}")
-            parts.append(f"det_recall={metrics.get('det_recall', float('nan')):.4f}")
-            if "det_false_positive_rate" in metrics:
-                parts.append(f"det_fpr={metrics.get('det_false_positive_rate', float('nan')):.4f}")
-        elif "det_positive_rate_on_loc" in metrics:
-            parts.append(f"det_pos_rate={metrics.get('det_positive_rate_on_loc', float('nan')):.4f}")
-        if metrics.get("num_region_samples", 0) > 0:
-            parts.append(f"region_acc={metrics.get('region_accuracy', float('nan')):.4f}")
+
+        det_den = int(metrics.get("det_tp", 0)) + int(metrics.get("det_fp", 0)) + int(metrics.get("det_fn", 0)) + int(metrics.get("det_tn", 0))
+        if det_den > 0:
+            parts.append(f"det_f1={metrics.get('det_f1', float('nan')):.3f}")
+            parts.append(f"det_p={metrics.get('det_precision', float('nan')):.3f}")
+            parts.append(f"det_r={metrics.get('det_recall', float('nan')):.3f}")
+
+        if int(metrics.get("num_region_samples", 0)) > 0:
+            parts.append(f"region_acc={metrics.get('region_accuracy', float('nan')):.3f}")
             if "region_top2_accuracy" in metrics:
-                parts.append(f"region_top2={metrics.get('region_top2_accuracy', float('nan')):.4f}")
-            parts.append(f"region_macro_recall={metrics.get('region_macro_recall', float('nan')):.4f}")
-        total_for_det = int(metrics.get("num_samples", metrics.get("num_loc_samples", 0)))
-        parts.append(f"det_n={total_for_det - int(metrics.get('num_loc_samples', 0))}")
+                parts.append(f"region_top2={metrics.get('region_top2_accuracy', float('nan')):.3f}")
+            parts.append(f"region_macro_r={metrics.get('region_macro_recall', float('nan')):.3f}")
+
+        parts.append(f"n={int(metrics.get('num_samples', metrics.get('num_loc_samples', 0)))}")
         parts.append(f"loc_n={int(metrics.get('num_loc_samples', 0))}")
-        line = " ".join(parts)
+        return " ".join(parts)
 
-        bins = metrics.get("severity_bins")
-        if isinstance(bins, dict) and len(bins) > 0:
-            bin_parts = []
-            for label in self.severity_bin_labels:
-                item = bins.get(label, {})
-                n = int(item.get("n", 0))
-                mae = float(item.get("mae_m3h", float("nan")))
-                if n > 0:
-                    bin_parts.append(f"{label}:mae={mae:.3f},n={n}")
-                else:
-                    bin_parts.append(f"{label}:n=0")
-            line = line + "\n" + f"{tag} severity_bins: " + " | ".join(bin_parts)
-
+    def format_region_brief(self, tag: str, metrics: Dict[str, Any]) -> Optional[str]:
+        """Return one compact per-region recall line, or ``None`` when unavailable."""
         per_region = metrics.get("per_region")
-        if isinstance(per_region, dict) and len(per_region) > 0 and metrics.get("num_region_samples", 0) > 0:
-            region_parts = []
-            for name, item in per_region.items():
-                n = int(item.get("n", 0))
-                recall = float(item.get("recall", float("nan")))
-                if n > 0:
-                    region_parts.append(f"{name}:recall={recall:.4f},n={n}")
-                else:
-                    region_parts.append(f"{name}:n=0")
-            line = line + "\n" + f"{tag} per_region: " + " | ".join(region_parts)
-        return line
+        if not isinstance(per_region, dict) or not per_region or int(metrics.get("num_region_samples", 0)) <= 0:
+            return None
+        items: List[str] = []
+        for name, item in per_region.items():
+            n = int(item.get("n", 0))
+            recall = float(item.get("recall", float("nan")))
+            items.append(f"{name}:r={recall:.3f},n={n}" if n > 0 else f"{name}:n=0")
+        return f"{tag} regions: " + " | ".join(items)
 
     def format_area_briefs(self, tag: str, metrics: Dict[str, Any]) -> List[str]:
+        """Format one compact raw-ranking localization line per Area."""
         area_metrics = metrics.get("area_metrics")
         if not isinstance(area_metrics, dict) or len(area_metrics) == 0:
             return []
+
         lines: List[str] = []
         for area_name in sorted(area_metrics.keys()):
-            area_tag = f"{tag} | {area_name}"
-            lines.append(self.format_brief(area_tag, area_metrics[area_name]))
+            item = area_metrics[area_name]
+            parts = [f"{tag} | {area_name}:"]
+            parts.append(f"AR={item.get('leak_ar', float('nan')):.2f}")
+            for k in self.topk_values:
+                parts.append(f"a{k}={item.get(f'accuracy_{k}', float('nan')):.3f}")
+            if self.oracle is not None:
+                parts.append(f"ATD={item.get('ATD', float('nan')):.1f}")
+                for r in self.success_radii_m:
+                    parts.append(f"s{int(r)}={item.get(f'success_at_{int(r)}', float('nan')):.3f}")
+            if int(item.get("num_severity_samples", 0)) > 0:
+                parts.append(f"sev_mae={item.get('severity_mae_m3h', float('nan')):.3f}")
+            if not math.isnan(float(item.get("det_positive_rate_on_loc", float("nan")))):
+                parts.append(f"det_r={item.get('det_positive_rate_on_loc', float('nan')):.3f}")
+            parts.append(f"n={int(item.get('num_loc_samples', 0))}")
+            lines.append(" ".join(parts))
         return lines

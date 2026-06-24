@@ -4,7 +4,7 @@ meta:
 
 paths:
   inp_path: "data/raw/L-TOWN/L-TOWN.inp"
-  output_dir: "data/simulate/L-TOWN"
+  output_dir: "data/temp"
 
 simulation:
   start_datetime: "2018-01-01 00:00" # 务必为周一零点，以便和inp文件中的pattern对齐（如果用水需求不涉及周模式则无所谓）
