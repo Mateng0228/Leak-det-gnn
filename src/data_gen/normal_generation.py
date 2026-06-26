@@ -1,10 +1,3 @@
-"""
-normal_generation.py
-
-Generate clean Predictor pretraining/adaptation scenarios under a known hydraulic state S.
-S may be empty (ordinary normal pretraining) or contain already-known background leaks. 
-"""
-
 from __future__ import annotations
 import argparse
 import copy
@@ -24,8 +17,12 @@ import pandas as pd
 
 from config_io import SimConfig
 from leak_simulator import LeakSimExecutor, LeakScenario, LeakRecord
+from ltown_simulator import LTownSimExecutor, prepare_ltown_inp_info
 
 H5_STR_DTYPE = h5py.string_dtype(encoding="utf-8")
+GENERATION_VERSION = "1.4.1"
+LTOWN_YEAR_START = pd.Timestamp("2019-01-01 00:00:00")
+LTOWN_NEXT_YEAR_START = pd.Timestamp("2020-01-01 00:00:00")
 
 
 # -------------------------- generic utils --------------------------
@@ -55,6 +52,65 @@ def random_scenario_start(anchor: pd.Timestamp, jitter_days: int, step_min: int,
     steps_per_day = int(24 * 60 // step_min)
     k = int(rng.integers(0, max(1, steps_per_day)))
     return pd.Timestamp(anchor) + pd.Timedelta(days=d, minutes=k * step_min)
+
+
+def _ltown_output_bounds(step_min: int) -> Tuple[pd.Timestamp, pd.Timestamp]:
+    step = pd.Timedelta(minutes=int(step_min))
+    if step <= pd.Timedelta(0):
+        raise ValueError("step_min must be positive")
+    return LTOWN_YEAR_START, LTOWN_NEXT_YEAR_START - step
+
+
+def validate_ltown_scenario_start(
+    start: pd.Timestamp,
+    duration: pd.Timedelta,
+    step_min: int,
+) -> pd.Timestamp:
+    """Validate that the complete retained output interval lies in 2019."""
+    start = pd.Timestamp(start)
+    duration_td = pd.Timedelta(duration)
+    if duration_td <= pd.Timedelta(0):
+        raise ValueError("scenario duration must be positive")
+
+    year_start, year_last = _ltown_output_bounds(step_min)
+    output_end = start + duration_td
+    if start < year_start or output_end > year_last:
+        raise ValueError(
+            "L-Town scenario output must stay within 2019: "
+            f"start={start}, end={output_end}, allowed=[{year_start}, {year_last}]"
+        )
+    return start
+
+
+def random_ltown_scenario_start(
+    anchor: pd.Timestamp,
+    jitter_days: int,
+    duration: pd.Timedelta,
+    step_min: int,
+    rng: np.random.Generator,
+) -> pd.Timestamp:
+    """Sample on the hydraulic grid while keeping the full output in 2019."""
+    step = pd.Timedelta(minutes=int(step_min))
+    duration_td = pd.Timedelta(duration)
+    if duration_td <= pd.Timedelta(0):
+        raise ValueError("scenario duration must be positive")
+
+    year_start, year_last = _ltown_output_bounds(step_min)
+    anchor = pd.Timestamp(anchor)
+    earliest = max(anchor, year_start)
+    jitter_last = anchor + pd.Timedelta(days=max(0, int(jitter_days)) + 1) - step
+    latest = min(jitter_last, year_last - duration_td)
+
+    if latest < earliest:
+        raise ValueError(
+            "No valid L-Town start time remains after intersecting the 2019 range "
+            f"with anchor={anchor}, jitter_days={jitter_days}, duration={duration_td}."
+        )
+
+    span_steps = int((latest - earliest) // step)
+    offset_steps = int(rng.integers(0, span_steps + 1))
+    start = earliest + offset_steps * step
+    return validate_ltown_scenario_start(start, duration_td, step_min)
 
 
 def ensure_removed(path: Path) -> None:
@@ -226,13 +282,15 @@ def build_known_state_scenario(
     duration: pd.Timedelta,
     known_leaks: Sequence[Dict[str, Any]],
     step_min: int,
+    warmup_days: int,
 ) -> LeakScenario:
     scenario_start = pd.Timestamp(scenario_start)
     scenario_end = scenario_start + pd.Timedelta(duration)
     leak_end = scenario_end + pd.Timedelta(minutes=int(step_min))
+    known_state_start = scenario_start - pd.Timedelta(days=int(warmup_days))
     records = _make_known_leak_records(
         known_leaks,
-        scenario_start=scenario_start,
+        scenario_start=known_state_start,
         scenario_end=scenario_end,
         leak_end=leak_end,
     )
@@ -261,8 +319,25 @@ def _load_worker_cfg(config_path: str, output_root: Optional[str], warmup_days: 
     return cfg
 
 
+def _create_executor(
+    *,
+    cfg: SimConfig,
+    simulator_backend: str,
+    inp_info_dir: Optional[str],
+) -> Any:
+    backend = str(simulator_backend).strip().lower()
+    if backend == "default":
+        return LeakSimExecutor(cfg)
+    if backend == "ltown":
+        if not inp_info_dir:
+            raise ValueError("inp_info_dir is required when simulator_backend=ltown")
+        return LTownSimExecutor(cfg, inp_info_dir=inp_info_dir)
+    raise ValueError(f"Unknown simulator_backend={simulator_backend!r}")
+
+
 def _run_scenario_in_worker(
     *,
+    executor: Any,
     cfg: SimConfig,
     scen: LeakScenario,
     group_seed: int,
@@ -276,8 +351,7 @@ def _run_scenario_in_worker(
         cfg.meta.random_seed = int(group_seed)
     except Exception:
         pass
-    ex = LeakSimExecutor(cfg)
-    return ex.run_scenario(
+    return executor.run_scenario(
         scen,
         ramp_update_minutes=int(ramp_update_minutes),
         ramp_shape=str(ramp_shape),
@@ -286,42 +360,67 @@ def _run_scenario_in_worker(
 
 
 def run_one_group(task: Dict[str, Any]) -> Dict[str, Any]:
-    cfg = _load_worker_cfg(config_path=task["config_path"], output_root=task.get("output_root"), warmup_days=int(task["warmup_days"]))
+    cfg = _load_worker_cfg(
+        config_path=task["config_path"],
+        output_root=task.get("output_root"),
+        warmup_days=int(task["warmup_days"]),
+    )
     produced: Dict[str, Dict[str, Any]] = {}
     failed_entries: List[Dict[str, Any]] = []
+    executor = _create_executor(
+        cfg=cfg,
+        simulator_backend=str(task["simulator_backend"]),
+        inp_info_dir=task.get("inp_info_dir"),
+    )
 
-    for job in task["jobs"]:
-        scen = job["scenario"]
-        kind = str(job["kind"])
-        try:
-            res = _run_scenario_in_worker(
-                cfg=cfg,
-                scen=scen,
-                group_seed=int(task["group_seed"]),
-                ramp_update_minutes=int(task["ramp_update_minutes"]),
-                ramp_shape=str(task["ramp_shape"]),
-                default_discharge_coeff=float(task["default_discharge_coeff"]),
-            )
-            produced[kind] = {
-                "scenario_id": scen.scenario_id,
-                "scenario_dir": res.get("scenario_dir"),
-                "sensors_csv": res.get("sensors_path"),
-                "sensors_gt_csv": res.get("sensors_gt_path"),
-                "leak_flow_m3h_csv": res.get("leak_path"),
-                "meta_json": res.get("meta_path"),
-                "scenario_seed": int(task["group_seed"]),
-                "kind": kind,
-            }
-        except Exception as e:
-            failed_entries.append({
-                "group_id": int(task["group_id"]),
-                "group_uid": str(task["group_uid"]),
-                "scenario_id": scen.scenario_id,
-                "kind": kind,
-                "error": repr(e),
-            })
-            if not bool(task["continue_on_error"]):
-                raise
+    try:
+        for job in task["jobs"]:
+            scen = job["scenario"]
+            kind = str(job["kind"])
+            try:
+                res = _run_scenario_in_worker(
+                    executor=executor,
+                    cfg=cfg,
+                    scen=scen,
+                    group_seed=int(task["group_seed"]),
+                    ramp_update_minutes=int(task["ramp_update_minutes"]),
+                    ramp_shape=str(task["ramp_shape"]),
+                    default_discharge_coeff=float(task["default_discharge_coeff"]),
+                )
+                if (
+                    str(task["simulator_backend"]) == "ltown"
+                    and not res.get("link_flows_path")
+                ):
+                    raise RuntimeError(
+                        "LTownSimExecutor did not return link_flows_path; "
+                        "ltown_simulator_v1_4 or later is required"
+                    )
+
+                produced[kind] = {
+                    "scenario_id": scen.scenario_id,
+                    "scenario_dir": res.get("scenario_dir"),
+                    "sensors_csv": res.get("sensors_path"),
+                    "sensors_gt_csv": res.get("sensors_gt_path"),
+                    "leak_flow_m3h_csv": res.get("leak_path"),
+                    "link_flows_m3h_csv": res.get("link_flows_path"),
+                    "meta_json": res.get("meta_path"),
+                    "scenario_seed": int(task["group_seed"]),
+                    "kind": kind,
+                }
+            except Exception as e:
+                failed_entries.append({
+                    "group_id": int(task["group_id"]),
+                    "group_uid": str(task["group_uid"]),
+                    "scenario_id": scen.scenario_id,
+                    "kind": kind,
+                    "error": repr(e),
+                })
+                if not bool(task["continue_on_error"]):
+                    raise
+    finally:
+        close = getattr(executor, "close", None)
+        if callable(close):
+            close()
 
     ok_group = None
     if not failed_entries and "observed" in produced:
@@ -344,9 +443,15 @@ def run_one_group(task: Dict[str, Any]) -> Dict[str, Any]:
 
 # -------------------------- HDF5 packing --------------------------
 
-def read_timeseries_csv(path: str | Path) -> Tuple[np.ndarray, np.ndarray, List[str]]:
+def read_timeseries_csv(
+    path: str | Path,
+    *,
+    allow_timestamp_only: bool = False,
+) -> Optional[Tuple[np.ndarray, np.ndarray, List[str]]]:
     df = pd.read_csv(path)
     if df.shape[1] < 2:
+        if allow_timestamp_only and df.shape[1] == 1:
+            return None
         raise ValueError(f"timeseries csv must contain timestamp + >=1 value columns: {path}")
     ts = pd.to_datetime(df.iloc[:, 0], utc=False, errors="raise")
     ts_i64 = ts.to_numpy(dtype="datetime64[ns]").view("int64").copy()
@@ -430,13 +535,26 @@ def _append_int(h5: h5py.File, name: str, value: int) -> int:
     return _append_scalar(h5, name, int(value), dtype=np.int64)
 
 
-def read_timeseries_entry(csv_path: Optional[str | Path], meta_json_path: Optional[str | Path] = None) -> Optional[Dict[str, Any]]:
+def read_timeseries_entry(
+    csv_path: Optional[str | Path],
+    meta_json_path: Optional[str | Path] = None,
+    *,
+    allow_timestamp_only: bool = False,
+) -> Optional[Dict[str, Any]]:
     if not csv_path:
         return None
     p = Path(csv_path)
     if not p.exists():
         return None
-    ts_i64, values, cols = read_timeseries_csv(p)
+
+    parsed = read_timeseries_csv(
+        p,
+        allow_timestamp_only=bool(allow_timestamp_only),
+    )
+    if parsed is None:
+        return None
+
+    ts_i64, values, cols = parsed
     meta_obj = safe_load_json(meta_json_path)
     return {
         "timestamps": np.asarray(ts_i64, dtype=np.int64),
@@ -474,6 +592,32 @@ def append_timeseries_to_h5(h5: h5py.File, prefix: str, entry: Optional[Dict[str
     return int(offset_ts), int(len_ts)
 
 
+def append_optional_timeseries_aligned(
+    h5: h5py.File,
+    prefix: str,
+    entry: Optional[Dict[str, Any]],
+    *,
+    group_index: int,
+) -> Tuple[int, int]:
+    """
+    Append an optional timeseries while keeping per-group metadata aligned,
+    including append-mode shards created by older versions.
+    """
+    offsets_name = f"{prefix}_offsets"
+    current_count = int(h5[offsets_name].shape[0]) if offsets_name in h5 else 0
+    if current_count > int(group_index):
+        raise RuntimeError(
+            f"optional timeseries {prefix} already has {current_count} groups, "
+            f"but current group index is {group_index}"
+        )
+
+    while current_count < int(group_index):
+        append_timeseries_to_h5(h5, prefix, None)
+        current_count += 1
+
+    return append_timeseries_to_h5(h5, prefix, entry)
+
+
 def cleanup_group_raw_paths(ok_group: Optional[Dict[str, Any]]) -> None:
     if not ok_group:
         return
@@ -493,6 +637,9 @@ def build_group_manifest_entry(*, ok_group: Dict[str, Any], shard_relpath: str, 
         "status": "ok",
         "group_id": int(meta["group_id"]),
         "group_seed": int(meta["group_seed"]),
+        "generation_version": str(meta.get("generation_version", GENERATION_VERSION)),
+        "simulator_backend": str(meta.get("simulator_backend", "default")),
+        "has_link_flows_m3h": str(meta.get("simulator_backend", "default")) == "ltown",
         "state_id": str(meta.get("state_id", "")),
         "state_mode": str(meta.get("state_mode", "")),
         "known_leaks": list(meta.get("known_leaks", [])),
@@ -517,7 +664,22 @@ def pack_group_to_hdf5(*, out_root: Path, group_write_index: int, groups_per_sha
 
     obs_sensors = read_timeseries_entry(observed["sensors_csv"], observed.get("meta_json"))
     obs_sensors_gt = read_timeseries_entry(observed["sensors_gt_csv"], None)
-    obs_leak_flow = read_timeseries_entry(observed.get("leak_flow_m3h_csv"), None)
+    # An empty known state produces a valid timestamp-only leak_flow_m3h.csv.
+    # Store that optional series as absent instead of trying to create a
+    # zero-column HDF5 value dataset.
+    obs_leak_flow = read_timeseries_entry(
+        observed.get("leak_flow_m3h_csv"),
+        None,
+        allow_timestamp_only=True,
+    )
+
+    simulator_backend = str(ok_group["group_meta"].get("simulator_backend", "default"))
+    obs_link_flows = None
+    if simulator_backend == "ltown":
+        link_flows_path = observed.get("link_flows_m3h_csv")
+        if not link_flows_path:
+            raise ValueError("L-Town normal group is missing link_flows_m3h.csv")
+        obs_link_flows = read_timeseries_entry(link_flows_path, None)
 
     with h5py.File(str(shard_path), mode="a") as h5:
         h5.attrs.setdefault("format", "normal_flat_group_hdf5_v1")
@@ -530,6 +692,15 @@ def pack_group_to_hdf5(*, out_root: Path, group_write_index: int, groups_per_sha
         append_timeseries_to_h5(h5, "observed_sensors", obs_sensors)
         append_timeseries_to_h5(h5, "observed_sensors_gt", obs_sensors_gt)
         append_timeseries_to_h5(h5, "observed_leak_flow_m3h", obs_leak_flow)
+
+        optional_flow_exists = "observed_link_flows_m3h_offsets" in h5
+        if simulator_backend == "ltown" or optional_flow_exists:
+            append_optional_timeseries_aligned(
+                h5,
+                "observed_link_flows_m3h",
+                obs_link_flows,
+                group_index=local_idx,
+            )
 
     return build_group_manifest_entry(ok_group=ok_group, shard_relpath=shard_relpath, h5_group_index=local_idx)
 
@@ -545,6 +716,7 @@ def write_raw_predictor_view(*, out_root: Path, ok_group: Dict[str, Any]) -> Non
         "observed_pressure_csv": ok_group["observed"].get("sensors_csv"),
         "observed_pressure_gt_csv": ok_group["observed"].get("sensors_gt_csv"),
         "observed_leak_flow_m3h_csv": ok_group["observed"].get("leak_flow_m3h_csv"),
+        "observed_link_flows_m3h_csv": ok_group["observed"].get("link_flows_m3h_csv"),
     }
     with open(group_dir / "meta.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
@@ -558,6 +730,8 @@ def main() -> None:
     ap.add_argument("--output_root", type=str, required=True, help="output dir, overrides cfg.paths.output_dir")
     ap.add_argument("--known_state", type=str, default="", help="known-state JSON path. Empty or omitted means S=empty")
     ap.add_argument("--seed", type=int, default=42, help="base seed")
+    ap.add_argument("--simulator_backend", type=str, default="default", choices=["default", "ltown"])
+    ap.add_argument("--inp_info_dir", type=str, default=None, help="shared pre-parsed Real-INP directory; required for simulator_backend=ltown")
 
     # group count
     ap.add_argument("--n_scenarios", type=int, default=200, help="number of normal scenario groups to generate")
@@ -567,7 +741,7 @@ def main() -> None:
 
     # simulation time anchor / warmup
     ap.add_argument("--fixed_start_datetime", type=str, default=None, help="optional fixed scenario start")
-    ap.add_argument("--jitter_days", type=int, default=365 * 2, help="start jitter days when fixed_start_datetime is not set")
+    ap.add_argument("--jitter_days", type=int, default=365, help="start jitter days when fixed_start_datetime is not set")
     ap.add_argument("--warmup_days", type=int, default=0, help="override cfg.simulation.warmup_days")
 
     # leak execution options
@@ -598,6 +772,18 @@ def main() -> None:
         cfg.paths.output_dir = str(args.output_root)
     except Exception:
         print("[WARN] cfg.paths.output_dir is not settable; please set output_dir in yaml.")
+
+    simulator_backend = str(args.simulator_backend).strip().lower()
+    prepared_inp_info_dir: Optional[str] = None
+    if simulator_backend == "ltown":
+        if not args.inp_info_dir:
+            raise ValueError("--inp_info_dir is required when --simulator_backend=ltown")
+        prepared_dir = prepare_ltown_inp_info(
+            source_inp=cfg.paths.inp_path,
+            output_dir=args.inp_info_dir,
+            overwrite=False,
+        )
+        prepared_inp_info_dir = str(prepared_dir)
 
     out_root = Path(args.output_root)
     out_root.mkdir(parents=True, exist_ok=True)
@@ -635,6 +821,10 @@ def main() -> None:
         if sid > 0:
             print(f"[INFO] append mode: found existing max sid={sid:06d}; new scenarios start from {(sid + 1):06d}")
 
+    print(f"[INFO] generation_version = {GENERATION_VERSION}")
+    print(f"[INFO] simulator_backend = {simulator_backend}")
+    if prepared_inp_info_dir is not None:
+        print(f"[INFO] inp_info_dir = {prepared_inp_info_dir}")
     print(f"[INFO] state_id = {state_id}")
     print(f"[INFO] state_mode = {state_mode}")
     print(f"[INFO] known leaks = {len(known_leaks)} | known pipes = {known_pipes}")
@@ -653,6 +843,16 @@ def main() -> None:
         duration = rng.choice(duration_list)
         if fixed_start is not None:
             start = fixed_start
+            if simulator_backend == "ltown":
+                start = validate_ltown_scenario_start(start, duration, step_min)
+        elif simulator_backend == "ltown":
+            start = random_ltown_scenario_start(
+                anchor=anchor,
+                jitter_days=int(args.jitter_days),
+                duration=duration,
+                step_min=step_min,
+                rng=rng,
+            )
         else:
             start = random_scenario_start(anchor, int(args.jitter_days), step_min, rng)
 
@@ -666,6 +866,7 @@ def main() -> None:
             duration=duration,
             known_leaks=known_leaks,
             step_min=step_min,
+            warmup_days=int(args.warmup_days),
         )
 
         group_uid = sanitize_id(f"normal_group_{group_id:06d}_{state_id}")
@@ -673,6 +874,8 @@ def main() -> None:
             "group_uid": group_uid,
             "group_id": group_id,
             "group_seed": group_seed,
+            "generation_version": GENERATION_VERSION,
+            "simulator_backend": simulator_backend,
             "state_id": state_id,
             "state_mode": state_mode,
             "known_state": None if str(args.known_state).strip() == "" else str(args.known_state),
@@ -702,6 +905,8 @@ def main() -> None:
                 "group_meta": common_meta,
                 "config_path": str(args.config),
                 "output_root": str(raw_root),
+                "simulator_backend": simulator_backend,
+                "inp_info_dir": prepared_inp_info_dir,
                 "warmup_days": int(args.warmup_days),
                 "ramp_update_minutes": int(args.ramp_update_minutes),
                 "ramp_shape": str(args.ramp_shape),

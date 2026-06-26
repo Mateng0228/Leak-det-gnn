@@ -42,6 +42,12 @@ DEFAULT_BACKGROUND_LEAKS: Tuple[Tuple[str, float], ...] = (
     ("p654", 0.0087735),
 )
 
+LTOWN_MONITORED_LINK_FLOW_IDS: Tuple[str, ...] = (
+    "p227",
+    "p235",
+    "PUMP_1",
+)
+
 SECTION_RE = re.compile(r"^\s*\[\s*([^\]]+?)\s*\]\s*(?:;.*)?$")
 SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
@@ -63,6 +69,71 @@ def _set_attr(obj: Any, name: str, value: Any) -> None:
         setattr(obj, name, value)
     except Exception:
         object.__setattr__(obj, name, value)
+
+
+def _boolean_switches(obj: Any) -> Dict[str, bool]:
+    """Return boolean config switches without depending on one config class."""
+    if obj is None:
+        return {}
+
+    raw: Any = None
+    if isinstance(obj, Mapping):
+        raw = dict(obj)
+    elif is_dataclass(obj):
+        raw = asdict(obj)
+    elif hasattr(obj, "model_dump"):
+        try:
+            raw = obj.model_dump()
+        except Exception:
+            raw = None
+    elif hasattr(obj, "dict"):
+        try:
+            raw = obj.dict()
+        except Exception:
+            raw = None
+    elif hasattr(obj, "__dict__"):
+        try:
+            raw = vars(obj)
+        except Exception:
+            raw = None
+
+    if not isinstance(raw, Mapping):
+        return {}
+
+    switches: Dict[str, bool] = {}
+    for key, value in raw.items():
+        if isinstance(value, (bool, np.bool_)):
+            switches[str(key)] = bool(value)
+    return switches
+
+
+def _pattern_demand_fast_path_decision(noise_switches: Any) -> Tuple[bool, Dict[str, bool]]:
+    """
+    Decide whether the compact INP can be used without demand-pattern rebuilding.
+
+    ``structure`` and ``sensor`` noise do not require demand-pattern processing.
+    Every other enabled boolean switch is treated conservatively as potentially
+    demand/pattern related. If the switch object cannot be inspected, the
+    inherited processing path is retained.
+    """
+    switches = _boolean_switches(noise_switches)
+    if not switches:
+        return False, switches
+
+    unrelated_switches = {
+        "structure",
+        "structure_noise",
+        "sensor",
+        "sensor_noise",
+        "measurement",
+        "measurement_noise",
+    }
+    relevant = {
+        name: enabled
+        for name, enabled in switches.items()
+        if name.strip().lower() not in unrelated_switches
+    }
+    return not any(relevant.values()), switches
 
 
 def _section_name(line: str) -> Optional[str]:
@@ -162,6 +233,55 @@ def _jsonable_record(record: LeakRecord) -> Dict[str, Any]:
 
 def _write_float_csv(frame: pd.DataFrame, path: Path) -> None:
     frame.to_csv(path, index_label="datetime", float_format="%.4f")
+
+
+def _extract_ltown_link_flows_m3h(
+    results: Any,
+    *,
+    result_time_index: pd.DatetimeIndex,
+    output_start: pd.Timestamp,
+    output_end: pd.Timestamp,
+) -> pd.DataFrame:
+    """Extract the three official L-Town link-flow channels.
+
+    Values are converted from WNTR's SI flow unit (m^3/s) to m^3/h.
+    The original sign is preserved so flow direction remains observable.
+    """
+    if "flowrate" not in results.link:
+        raise LTownSimulationError(
+            "WNTR results contain no link['flowrate']"
+        )
+
+    flowrate_all = results.link["flowrate"].copy()
+    if len(flowrate_all.index) != len(result_time_index):
+        raise LTownSimulationError(
+            "Link flow result length does not match node pressure result length"
+        )
+    flowrate_all.index = result_time_index
+
+    missing = [
+        link_id
+        for link_id in LTOWN_MONITORED_LINK_FLOW_IDS
+        if link_id not in flowrate_all.columns
+    ]
+    if missing:
+        raise LTownSimulationError(
+            "Monitored L-Town links are missing from flow results: "
+            + ", ".join(missing)
+        )
+
+    output_mask = (
+        (flowrate_all.index >= output_start)
+        & (flowrate_all.index <= output_end)
+    )
+    return (
+        flowrate_all.loc[
+            output_mask,
+            list(LTOWN_MONITORED_LINK_FLOW_IDS),
+        ]
+        .astype(float)
+        * 3600.0
+    )
 
 
 def _copy_record_with_pipe(record: LeakRecord, pipe_id: str) -> LeakRecord:
@@ -1086,14 +1206,14 @@ class LTownSimExecutor(LeakSimExecutor):
                     )
                 seen_background_pipes.add(pipe_id)
 
-                # The v1.2 replay mode is intended for 2019, where all four
+                # The v1.3 replay mode is intended for 2019, where all four
                 # default background leaks have already reached peak and remain
                 # active throughout the replay interval.
                 if peak_datetime > simulation_start:
                     raise LTownSimulationError(
                         f"Default background leak '{pipe_id}' has not reached "
                         f"peak at simulation_start={simulation_start}. "
-                        "The v1.2 default-background shortcut is intended for "
+                        "The v1.3 default-background shortcut is intended for "
                         "2019 replay windows."
                     )
                 if end_datetime < simulation_end:
@@ -1427,6 +1547,7 @@ class LTownSimExecutor(LeakSimExecutor):
         sensors_path = scenario_dir / "sensors.csv"
         sensors_gt_path = scenario_dir / "sensors_gt.csv"
         leak_path = scenario_dir / "leak_flow_m3h.csv"
+        link_flows_path = scenario_dir / "link_flows_m3h.csv"
         diagnostics_path = scenario_dir / "ltown_diagnostics.csv"
         meta_path = scenario_dir / "meta.json"
 
@@ -1446,12 +1567,16 @@ class LTownSimExecutor(LeakSimExecutor):
         )
         runtime = LeakSimExecutor(runtime_cfg)
 
-        required_methods = (
+        pattern_demand_fast_path, noise_switch_snapshot = (
+            _pattern_demand_fast_path_decision(runtime_cfg.noise_switches)
+        )
+        required_methods = [
             "_apply_structure_noise",
-            "_apply_pattern_and_demand_noise",
             "_inject_leaks_with_ramp",
             "_apply_sensor_noise",
-        )
+        ]
+        if not pattern_demand_fast_path:
+            required_methods.append("_apply_pattern_and_demand_noise")
         missing_methods = [
             name for name in required_methods if not hasattr(runtime, name)
         ]
@@ -1483,12 +1608,18 @@ class LTownSimExecutor(LeakSimExecutor):
             runtime._apply_structure_noise(wn)
 
         # runtime_cfg.simulation.start_datetime equals simulation_start, therefore
-        # the inherited pattern logic sees zero absolute offset. The compact INP
-        # has already been aligned and must not be shifted a second time.
-        runtime._apply_pattern_and_demand_noise(
-            wn,
-            time_index=time_index_all,
-            step_min=step_min,
+        # the inherited pattern logic sees zero absolute offset. When all
+        # demand/pattern-related noise switches are disabled, the compact INP is
+        # already final and can be used directly without rebuilding node patterns.
+        t0 = time.perf_counter()
+        if not pattern_demand_fast_path:
+            runtime._apply_pattern_and_demand_noise(
+                wn,
+                time_index=time_index_all,
+                step_min=step_min,
+            )
+        timings["pattern_demand_processing_seconds"] = (
+            time.perf_counter() - t0
         )
 
         enable_wntr_leak_area_setter()
@@ -1550,6 +1681,12 @@ class LTownSimExecutor(LeakSimExecutor):
 
         label_df = pressure_output.loc[:, sensor_nodes].copy()
         sensor_df = runtime._apply_sensor_noise(label_df.copy())
+        link_flows_df = _extract_ltown_link_flows_m3h(
+            results,
+            result_time_index=result_time_index,
+            output_start=output_start,
+            output_end=output_end,
+        )
 
         if "leak_demand" not in results.node:
             raise LTownSimulationError(
@@ -1622,6 +1759,7 @@ class LTownSimExecutor(LeakSimExecutor):
         _write_float_csv(sensor_df, sensors_path)
         _write_float_csv(label_df, sensors_gt_path)
         _write_float_csv(leak_df, leak_path)
+        _write_float_csv(link_flows_df, link_flows_path)
         _write_float_csv(diagnostics, diagnostics_path)
 
         source_mode = (
@@ -1667,7 +1805,7 @@ class LTownSimExecutor(LeakSimExecutor):
                 "default_discharge_coeff": float(default_discharge_coeff),
             },
             "ltown": {
-                "version": "v1.2",
+                "version": "v1.4",
                 "inp_source_mode": source_mode,
                 "compact_inp": compact_meta,
                 "background_leaks": [
@@ -1680,14 +1818,30 @@ class LTownSimExecutor(LeakSimExecutor):
                     for pipe_id, diameter_m in DEFAULT_BACKGROUND_LEAKS
                 ],
                 "background_leaks_excluded_from_label_csv": True,
+                "pattern_demand_processing": {
+                    "mode": (
+                        "compact_inp_direct"
+                        if pattern_demand_fast_path
+                        else "inherited_noise_pipeline"
+                    ),
+                    "fast_path": bool(pattern_demand_fast_path),
+                    "noise_switches": noise_switch_snapshot,
+                },
                 "pump_control_assistance": False,
                 "tank_level_source": "inp_default",
+                "monitored_link_flows": {
+                    "link_ids": list(LTOWN_MONITORED_LINK_FLOW_IDS),
+                    "unit": "m3/h",
+                    "flow_direction_preserved": True,
+                    "warmup_excluded": True,
+                },
             },
             "timings": timings,
             "outputs": {
                 "sensors_csv": str(sensors_path),
                 "sensors_gt_csv": str(sensors_gt_path),
                 "leak_flow_m3h_csv": str(leak_path),
+                "link_flows_m3h_csv": str(link_flows_path),
                 "ltown_diagnostics_csv": str(diagnostics_path),
             },
         }
@@ -1702,6 +1856,7 @@ class LTownSimExecutor(LeakSimExecutor):
             "sensors_path": str(sensors_path),
             "sensors_gt_path": str(sensors_gt_path),
             "leak_path": str(leak_path),
+            "link_flows_path": str(link_flows_path),
             "meta_path": str(meta_path),
             "diagnostics_path": str(diagnostics_path),
         }
@@ -1772,6 +1927,7 @@ class LTownSimExecutor(LeakSimExecutor):
         sensors_path = scenario_dir / "sensors.csv"
         sensors_gt_path = scenario_dir / "sensors_gt.csv"
         leak_path = scenario_dir / "leak_flow_m3h.csv"
+        link_flows_path = scenario_dir / "link_flows_m3h.csv"
         diagnostics_path = scenario_dir / "ltown_diagnostics.csv"
         meta_path = scenario_dir / "meta.json"
 
@@ -1907,6 +2063,12 @@ class LTownSimExecutor(LeakSimExecutor):
             :, sensor_nodes
         ].copy()
         sensor_df = label_df.copy()
+        link_flows_df = _extract_ltown_link_flows_m3h(
+            results,
+            result_time_index=result_time_index,
+            output_start=output_start,
+            output_end=output_end,
+        )
 
         if "leak_demand" not in results.node:
             raise LTownSimulationError(
@@ -2014,6 +2176,7 @@ class LTownSimExecutor(LeakSimExecutor):
         _write_float_csv(sensor_df, sensors_path)
         _write_float_csv(label_df, sensors_gt_path)
         _write_float_csv(leak_df, leak_path)
+        _write_float_csv(link_flows_df, link_flows_path)
         _write_float_csv(
             diagnostics,
             diagnostics_path,
@@ -2165,7 +2328,7 @@ class LTownSimExecutor(LeakSimExecutor):
                 ],
             },
             "ltown": {
-                "version": "v1.2",
+                "version": "v1.4",
                 "inp_source_mode": source_mode,
                 "compact_inp": compact_meta,
                 "background_leaks": [
@@ -2187,6 +2350,12 @@ class LTownSimExecutor(LeakSimExecutor):
                 "background_leaks_excluded_from_label_csv": True,
                 "pump_control_assistance": False,
                 "tank_level_source": "inp_default",
+                "monitored_link_flows": {
+                    "link_ids": list(LTOWN_MONITORED_LINK_FLOW_IDS),
+                    "unit": "m3/h",
+                    "flow_direction_preserved": True,
+                    "warmup_excluded": True,
+                },
             },
             "timings": timings,
             "outputs": {
@@ -2198,6 +2367,9 @@ class LTownSimExecutor(LeakSimExecutor):
                 ),
                 "leak_flow_m3h_csv": str(
                     leak_path
+                ),
+                "link_flows_m3h_csv": str(
+                    link_flows_path
                 ),
                 "ltown_diagnostics_csv": str(
                     diagnostics_path
@@ -2227,52 +2399,10 @@ class LTownSimExecutor(LeakSimExecutor):
                 sensors_gt_path
             ),
             "leak_path": str(leak_path),
+            "link_flows_path": str(link_flows_path),
             "meta_path": str(meta_path),
             "diagnostics_path": str(
                 diagnostics_path
             ),
         }
-    
-if __name__ == "__main__":
-    import time
-    from datetime import datetime
-    from pathlib import Path
-
-    # cfg = SimConfig.from_yaml("configs/sim_LT-Real.yaml")
-    # cfg.simulation.warmup_days = 1
-    # output_start = datetime(2019, 1, 1, 0, 0)
-    # output_end = datetime(2019, 1, 4, 0, 0)
-    # scenario = LeakScenario(
-    #     scenario_id="short_test",
-    #     start_datetime=output_start.strftime("%Y-%m-%d %H:%M"),
-    #     duration_seconds=int((output_end - output_start).total_seconds()),
-    #     leak_records=[],
-    # )
-
-    # start_time = time.time()
-    # with LTownSimExecutor(cfg) as executor:
-    #     result = executor.run_scenario(scenario)
-    # elapsed = time.time() - start_time
-    # print(f"运行时间：{elapsed:.2f} 秒")
-
-    cfg = SimConfig.from_yaml("configs/sim_LT-Real.yaml")
-    cfg.simulation.warmup_days = 1
-    output_start = datetime(2019, 1, 1, 0, 0)
-    output_end = datetime(2019, 12, 31, 0, 0)
-    scenario = LeakScenario(
-        scenario_id="replay_test",
-        start_datetime=output_start.strftime("%Y-%m-%d %H:%M"),
-        duration_seconds=int((output_end - output_start).total_seconds()),
-        leak_records=[],
-    )
-
-    start_time = time.time()
-    with LTownSimExecutor(cfg) as executor:
-        result = executor.run_historical_replay(
-            scenario,
-            leakage_config_path="data/raw/L-TOWN/historical_leakage.yaml",
-            ramp_update_minutes=60,
-        )
-    elapsed = time.time() - start_time
-    print(f"运行时间：{elapsed:.2f} 秒")
 

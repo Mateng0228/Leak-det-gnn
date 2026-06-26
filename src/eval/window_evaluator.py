@@ -750,6 +750,43 @@ class DetectorEvaluator:
             items.append(f"{name}:r={recall:.3f},n={n}" if n > 0 else f"{name}:n=0")
         return f"{tag} regions: " + " | ".join(items)
 
+    def format_severity_bins_brief(self, tag: str, metrics: Dict[str, Any]) -> Optional[str]:
+        """Return one compact global severity-by-flow-bin line.
+
+        The evaluator already stores the complete bin statistics in
+        ``metrics["severity_bins"]``. This helper only formats those values for
+        concise VAL/TEST console output. Area-specific bins remain available in
+        ``metrics["area_metrics"]`` and ``summary.json`` but are not expanded
+        here.
+        """
+        if int(metrics.get("num_severity_samples", 0)) <= 0:
+            return None
+        severity_bins = metrics.get("severity_bins")
+        if not isinstance(severity_bins, dict) or not severity_bins:
+            return None
+
+        def _fmt_bound(x: float) -> str:
+            if math.isinf(float(x)):
+                return "inf"
+            if float(x).is_integer():
+                return str(int(x))
+            return f"{float(x):g}"
+
+        items: List[str] = []
+        for idx, label in enumerate(self.severity_bin_labels):
+            item = severity_bins.get(label, {})
+            n = int(item.get("n", 0))
+            lo = self.severity_bins_m3h[idx]
+            hi = self.severity_bins_m3h[idx + 1]
+            interval = f"[{_fmt_bound(lo)},{_fmt_bound(hi)})"
+            if n > 0:
+                mae = float(item.get("mae_m3h", float("nan")))
+                rmse = float(item.get("rmse_m3h", float("nan")))
+                items.append(f"{interval}:n={n},mae={mae:.3f},rmse={rmse:.3f}")
+            else:
+                items.append(f"{interval}:n=0")
+        return f"{tag} severity bins: " + " | ".join(items)
+
     def format_area_briefs(self, tag: str, metrics: Dict[str, Any]) -> List[str]:
         """Format one compact raw-ranking localization line per Area."""
         area_metrics = metrics.get("area_metrics")
@@ -774,3 +811,4 @@ class DetectorEvaluator:
             parts.append(f"n={int(item.get('num_loc_samples', 0))}")
             lines.append(" ".join(parts))
         return lines
+
